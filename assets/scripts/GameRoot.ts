@@ -9,8 +9,8 @@
  */
 import {
   _decorator, AudioClip, AudioSource, Camera, Color, Component, EventKeyboard, EventMouse, EventTouch,
-  FogInfo, ImageAsset, Input, Layers, Material, Mesh, MeshRenderer, Node, ResolutionPolicy,
-  Texture2D, UITransform, Vec3,
+  FogInfo, ImageAsset, Input, Layers, Material, Mesh, MeshRenderer, Node, Prefab, ResolutionPolicy,
+  Texture2D, UITransform, Vec3, instantiate,
   assetManager, director, input, primitives, profiler, resources, sys, utils, view,
 } from 'cc';
 import { createSolidTexture } from './voxel/Atlas';
@@ -24,7 +24,7 @@ import {
 import {
   CONSUMABLES, ChestField, DropField, SKIN_PRESETS, TIER_COLORS, WEAPONS, HELMETS, ARMORS, RINGS, TOOLS,
   rollConsumableDrop, rollDrop,
-  handBoxes, fistBoxes, pickLegendary, rollBossLoot, rollChestLoot, flushNodeGraveyard,
+  handBoxes, fistBoxes, pickLegendary, rollBossLoot, rollChestLoot, flushNodeGraveyard, weaponKind,
   type BackpackItem, type ConsumableId, type ConsumableItem, type EquipDef, type SlotId,
 } from './game/Items';
 import { FACE_TEXTURES, Mob, MobField, mobName, MOB_TIER_COLORS, AFFIX_NAMES, type AffixKind, type MobKind } from './game/Mobs';
@@ -121,6 +121,14 @@ const HAND_POS = { x: 0.13, y: -0.83, z: -0.04 };
 /** 第三人称持械时刃身向外倾角（度） */
 const HAND_TILT = -14;
 
+/** KayKit Adventurers（CC0）武器模型：按外形替换方块手持模型；firstScale 为第一人称缩放 */
+const WEAPON_MODELS: Partial<Record<string, { model: string; scale: number; firstScale?: number; rotX: number }>> = {
+  sword: { model: 'sword_1handed', scale: 0.54, rotX: 0 },
+  dagger: { model: 'dagger', scale: 0.30, rotX: 0 },
+  heavy: { model: 'axe_2handed', scale: 0.50, firstScale: 0.40, rotX: 0 },
+  staff: { model: 'staff', scale: 0.50, firstScale: 0.30, rotX: 0 },
+};
+
 interface FxParticle {
   node: Node;
   vel: Vec3;
@@ -198,6 +206,10 @@ export class GameRoot extends Component {
   private viewModelMr: MeshRenderer | null = null;
   private switchFxT = 0;                  // 换装模型弹出
   private handItemId = '';
+  /** KayKit 武器预制体缓存 / 加载中标记 / 已生成的第一、第三人称模型节点 */
+  private weaponPrefabs = new Map<string, Prefab>();
+  private weaponLoading = new Set<string>();
+  private weaponModelNodes = new Map<string, { third: Node; first: Node }>();
 
   private target: RayHit | null = null;
   private actionCd = 0;
@@ -928,6 +940,81 @@ export class GameRoot extends Component {
         this.handNode.setScale(s, s, s);
       }
       this.switchFxT = 0.15;
+      this.applyWeaponModel();
+    }
+  }
+
+  /** 异步载入 KayKit 武器预制体；失败时保留方块模型 */
+  private loadWeaponPrefab(model: string): void {
+    if (this.weaponPrefabs.has(model) || this.weaponLoading.has(model)) return;
+    this.weaponLoading.add(model);
+    resources.load(`models/kaykit/${model}/${model}`, Prefab, (err, prefab) => {
+      this.weaponLoading.delete(model);
+      if (err || !prefab) {
+        console.warn('[weapon] 模型加载失败', model, err);
+        return;
+      }
+      this.weaponPrefabs.set(model, prefab);
+      this.applyWeaponModel();
+    });
+  }
+
+  /** 切换手持武器的 3D 模型：有模型则替换方块模型，否则回退 */
+  private applyWeaponModel(): void {
+    const item = this.handItem;
+    const vis = item ? WEAPON_MODELS[weaponKind(item.def.id)] : undefined;
+    const prefab = vis ? this.weaponPrefabs.get(vis.model) : undefined;
+    let shown = false;
+    if (vis && prefab && this.handNode && this.viewModel) {
+      let pair = this.weaponModelNodes.get(vis.model);
+      if (!pair) {
+        pair = {
+          third: this.spawnWeaponModel(prefab, this.handNode, vis, vis.scale),
+          first: this.spawnWeaponModel(prefab, this.viewModel, vis, vis.firstScale ?? vis.scale),
+        };
+        this.weaponModelNodes.set(vis.model, pair);
+      }
+      for (const [key, p] of this.weaponModelNodes) {
+        p.third.active = key === vis.model;
+        p.first.active = key === vis.model;
+      }
+      shown = true;
+    } else {
+      for (const p of this.weaponModelNodes.values()) {
+        p.third.active = false;
+        p.first.active = false;
+      }
+      if (vis) this.loadWeaponPrefab(vis.model);
+    }
+    if (this.handMr) this.handMr.enabled = !shown;
+    if (this.viewModelMr) this.viewModelMr.enabled = !shown;
+  }
+
+  /** 在第一/第三人称挂点生成武器模型 */
+  private spawnWeaponModel(prefab: Prefab, parent: Node, vis: { rotX: number }, scale: number): Node {
+    const node = instantiate(prefab);
+    node.name = 'WeaponModel';
+    node.parent = parent;
+    node.setPosition(0, 0, 0);
+    node.setRotationFromEuler(vis.rotX, 0, 0);
+    node.setScale(scale, scale, scale);
+    this.makeUnlit(node);
+    return node;
+  }
+
+  /** glTF 默认 PBR 材质，本作场景无灯光，转为无光照材质保证可见 */
+  private makeUnlit(root: Node): void {
+    const renderers = root.getComponentsInChildren(MeshRenderer);
+    for (const mr of renderers) {
+      for (let i = 0; i < mr.materials.length; i++) {
+        const src = mr.getMaterial(i);
+        const tex = src ? (src.getProperty('albedoMap') as Texture2D | null) : null;
+        const mat = new Material();
+        mat.initialize({ effectName: 'builtin-unlit' });
+        mat.setProperty('mainColor', Color.WHITE);
+        if (tex) mat.setProperty('mainTexture', tex);
+        mr.setMaterial(mat, i);
+      }
     }
   }
 

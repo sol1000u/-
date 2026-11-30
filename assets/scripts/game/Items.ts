@@ -326,7 +326,7 @@ export interface BackpackItem {
 }
 
 /** 武器外形分类：直剑 / 长柄 / 重器 / 短刃 / 弓 / 弩 / 喷管 / 法杖 */
-function weaponKind(id: string): 'spear' | 'heavy' | 'dagger' | 'sword' | 'bow' | 'crossbow' | 'gun' | 'staff' {
+export function weaponKind(id: string): 'spear' | 'heavy' | 'dagger' | 'sword' | 'bow' | 'crossbow' | 'gun' | 'staff' {
   if (id === 'w_spear') return 'spear';
   if (id === 'w_axe' || id === 'w_hammer' || id === 'w_scythe') return 'heavy';
   if (id === 'w_dagger') return 'dagger';
