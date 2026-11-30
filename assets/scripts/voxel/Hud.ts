@@ -9,7 +9,7 @@ import { Node } from 'cc';
 import { Painter, shadeHex } from '../render/Painter';
 
 export type HudState = 'loading' | 'menu' | 'playing' | 'paused' | 'dead' | 'fail';
-export type HudOverlay = 'none' | 'character' | 'bag' | 'ad' | 'reward';
+export type HudOverlay = 'none' | 'character' | 'bag' | 'ad' | 'reward' | 'upgrade' | 'daily' | 'rank';
 
 export type SlotId = 'weapon' | 'helmet' | 'armor' | 'ring' | 'tool';
 
@@ -137,6 +137,8 @@ export interface HudData {
   hurt: number;
   swing: number;
   adT: number;
+  /** 当前是否为真实 wx 广告（true 时不绘制模拟广告面板，底层只渲染冻结的游戏 HUD） */
+  adReal: boolean;
   char: CharPanelData | null;
   /** 物品栏面板数据（overlay==='bag' 时才有） */
   bag: BagPanelData | null;
@@ -161,6 +163,34 @@ export interface HudData {
   adTotal: number;
   /** v2.5 三个大招：充能 / 广告次数 / 冷却 */
   ults: Array<{ id: string; name: string; icon: string; color: string; charge: number; charges: number; cd: number }>;
+  /** v2.8 机甲：充能 0~100 / 广告次数 / 剩余秒数 / 结束冷却 */
+  mech: { charge: number; charges: number; active: number; cd: number };
+  /** v3.0 金币成长：条目列表（overlay==='upgrade' 时绘制） */
+  upgrades: Array<{
+    key: string; name: string; icon: string; color: string; desc: string;
+    level: number; max: number; cost: number; canBuy: boolean;
+  }>;
+  /** v3.1 每日福利：签到 + 任务（overlay==='daily' 时绘制） */
+  daily: {
+    checkedIn: boolean;
+    day: number;
+    checkReward: number;
+    streak: number;
+    tasks: Array<{
+      key: string; name: string; desc: string;
+      cur: number; need: number; reward: number; done: boolean; claimed: boolean;
+    }>;
+    /** 有任意可领取奖励（按钮红点） */
+    claimable: boolean;
+  };
+  /** v3.2 战绩榜：最高纪录 + 历史前 5 局（overlay==='rank' 时绘制） */
+  rank: {
+    bestWave: number;
+    bestKills: number;
+    runs: Array<{ wave: number; kills: number; date: string }>;
+  };
+  /** v3.2 复活币数量 */
+  reviveCoins: number;
   /** 大招释放的全屏演出（null = 无） */
   ultFx: { id: string; name: string; color: string; t: number; total: number } | null;
 }
@@ -303,6 +333,31 @@ export class Hud {
   private consSlots: Array<Rect & { id: string }> = [];
   /** 右侧中部「宝剑」悬浮按钮 */
   legendBtn = { x: 0, y: 0, r: 26, id: 'legend' };
+  /** v2.8 机甲按钮：位于「绝世武器」正下方，右下角挂广告小徽标 */
+  private mechBtn = { x: 0, y: 0, r: 24, id: 'mech' };
+  private mechAdBtn: Rect & { id: string } = { x: 0, y: 0, w: 0, h: 0, id: 'mechAd' };
+  /** v3.0 金币成长按钮（机甲按钮下方）与面板控件 */
+  private upgradeBtn = { x: 0, y: 0, r: 20, id: 'upgrade' };
+  private upgCloseBtn: Rect & { id: string } = { x: 0, y: 0, w: 0, h: 0, id: 'closeUpgrade' };
+  private upgRows: Array<Rect & { id: string }> = [];
+  private deadUpgradeBtn: Rect & { id: string } = { x: 0, y: 0, w: 0, h: 0, id: 'openUpgrade' };
+  /** v3.1 每日福利按钮与面板控件 */
+  private dailyBtn = { x: 0, y: 0, r: 20, id: 'daily' };
+  private dailyCloseBtn: Rect & { id: string } = { x: 0, y: 0, w: 0, h: 0, id: 'closeDaily' };
+  private dailyCheckInBtn: Rect & { id: string } = { x: 0, y: 0, w: 0, h: 0, id: 'dailyCheckIn' };
+  private dailyTaskRows: Array<Rect & { id: string }> = [];
+  private dailyClaimable = false;
+  /** v3.2 复活币 / 战绩榜控件 */
+  private deadTokenBtn: Rect & { id: string } = { x: 0, y: 0, w: 0, h: 0, id: 'tokenRevive' };
+  private deadRankBtn: Rect & { id: string } = { x: 0, y: 0, w: 0, h: 0, id: 'openRank' };
+  private failRankBtn: Rect & { id: string } = { x: 0, y: 0, w: 0, h: 0, id: 'openRank' };
+  private rankCloseBtn: Rect & { id: string } = { x: 0, y: 0, w: 0, h: 0, id: 'closeRank' };
+  private rankShareBtn: Rect & { id: string } = { x: 0, y: 0, w: 0, h: 0, id: 'rankShare' };
+  /** draw 时同步的机甲状态（命中测试用） */
+  private mechCharge = 0;
+  private mechCharges = 0;
+  private mechActive = 0;
+  private mechCd = 0;
   /** v2.5 左侧三个大招键 + 对应看广告按钮 */
   private ultBtns: Array<{ x: number; y: number; r: number; id: string }> = [];
   private ultAdBtns: Array<Rect & { id: string }> = [];
@@ -445,6 +500,16 @@ export class Hud {
     // === 右上：宝剑按钮贴在功能键行下方，避免与「视角/暂停/人物/物品」叠在一起 ===
     this.legendBtn = { x: W - 40 * u, y: topY + 36 * u + 34 * u, r: 24 * u, id: 'legend' };
 
+    // === v2.8 机甲按钮：放在「绝世武器」正下方，右下角广告徽标 ===
+    const mechCy = this.legendBtn.y + 24 * u + 14 * u + 24 * u;
+    this.mechBtn = { x: W - 40 * u, y: mechCy, r: 24 * u, id: 'mech' };
+    this.mechAdBtn = { x: this.mechBtn.x + 14 * u - 10 * u, y: mechCy + 14 * u - 10 * u, w: 20 * u, h: 20 * u, id: 'mechAd' };
+
+    // === v3.0 金币成长：机甲按钮正下方 ===
+    this.upgradeBtn = { x: W - 40 * u, y: mechCy + 24 * u + 12 * u + 20 * u, r: 20 * u, id: 'upgrade' };
+    // === v3.1 每日福利：成长按钮正下方 ===
+    this.dailyBtn = { x: W - 40 * u, y: this.upgradeBtn.y + 20 * u + 12 * u + 20 * u, r: 20 * u, id: 'daily' };
+
     // === 左下：三个大招键横排（摇杆右侧、快捷栏上方的空档），右下角挂广告小徽标 ===
     this.ultBtns = [];
     this.ultAdBtns = [];
@@ -464,6 +529,26 @@ export class Hud {
   hitTest(x: number, y: number): string | null {
     const u = this.u;
     if (this.overlay === 'ad') return null;
+    if (this.overlay === 'rank') {
+      if (this.inRect(this.rankCloseBtn, x, y)) return 'closeRank';
+      if (this.inRect(this.rankShareBtn, x, y)) return 'rankShare';
+      return null;
+    }
+    if (this.overlay === 'upgrade') {
+      if (this.inRect(this.upgCloseBtn, x, y)) return 'closeUpgrade';
+      for (const r of this.upgRows) {
+        if (this.inRect(r, x, y)) return r.id;
+      }
+      return null;
+    }
+    if (this.overlay === 'daily') {
+      if (this.inRect(this.dailyCloseBtn, x, y)) return 'closeDaily';
+      if (this.inRect(this.dailyCheckInBtn, x, y)) return 'dailyCheckIn';
+      for (const r of this.dailyTaskRows) {
+        if (this.inRect(r, x, y)) return r.id;
+      }
+      return null;
+    }
     if (this.overlay === 'reward') {
       // 二选一：未选时只能点两张卡；选后另一件可看广告，或点「收下」关闭
       if (this.rewardPicked < 0) {
@@ -476,12 +561,16 @@ export class Hud {
     }
     if (this.state === 'dead') {
       if (this.inRect(this.deadReviveBtn, x, y)) return 'adRevive';
+      if (this.inRect(this.deadTokenBtn, x, y)) return 'tokenRevive';
       if (this.inRect(this.deadRestartBtn, x, y)) return 'restart';
+      if (this.inRect(this.deadUpgradeBtn, x, y)) return 'openUpgrade';
+      if (this.inRect(this.deadRankBtn, x, y)) return 'openRank';
       return null;
     }
     if (this.state === 'fail') {
       if (this.inRect(this.failRetryBtn, x, y)) return 'retryWave';
       if (this.inRect(this.failHomeBtn, x, y)) return 'failHome';
+      if (this.inRect(this.failRankBtn, x, y)) return 'openRank';
       return null;
     }
     if (this.overlay === 'character') {
@@ -551,6 +640,38 @@ export class Hud {
       if (dx * dx + dy * dy <= (b.r + 8 * u) * (b.r + 8 * u)) return 'legend';
     }
 
+    // 机甲：右下角广告徽标优先（仅未充满且没有可用次数时显示）
+    {
+      const a = this.mechAdBtn;
+      const showAd = this.mechActive <= 0 && this.mechCharge < 100 && this.mechCharges <= 0 && this.mechCd <= 0;
+      if (showAd) {
+        const ax = a.x + a.w / 2;
+        const ay = a.y + a.h / 2;
+        const adx = x - ax;
+        const ady = y - ay;
+        if (adx * adx + ady * ady <= (a.w * 0.62) * (a.w * 0.62)) return a.id;
+      }
+      const b = this.mechBtn;
+      const dx = x - b.x;
+      const dy = y - b.y;
+      if (dx * dx + dy * dy <= (b.r + 8 * u) * (b.r + 8 * u)) return b.id;
+    }
+
+    // v3.0 金币成长按钮
+    {
+      const b = this.upgradeBtn;
+      const dx = x - b.x;
+      const dy = y - b.y;
+      if (dx * dx + dy * dy <= (b.r + 8 * u) * (b.r + 8 * u)) return b.id;
+    }
+    // v3.1 每日福利按钮
+    {
+      const b = this.dailyBtn;
+      const dx = x - b.x;
+      const dy = y - b.y;
+      if (dx * dx + dy * dy <= (b.r + 8 * u) * (b.r + 8 * u)) return b.id;
+    }
+
     for (const b of [this.btnAttack, this.btnJump, this.btnPlace, this.btnBreak]) {
       const dx = x - b.x;
       const dy = y - b.y;
@@ -590,6 +711,10 @@ export class Hud {
     this.freeT = d.freeT;
     this.safeTop = d.safeTop || 0;
     this.mode = d.mode;
+    this.mechCharge = d.mech ? d.mech.charge : 0;
+    this.mechCharges = d.mech ? d.mech.charges : 0;
+    this.mechActive = d.mech ? d.mech.active : 0;
+    this.mechCd = d.mech ? d.mech.cd : 0;
     this.musicOn = d.musicOn;
     this.musicVol = d.musicVol;
     this.rewardPicked = d.rewardPicked;
@@ -604,12 +729,18 @@ export class Hud {
     } else if (d.state === 'menu') {
       this.drawMenu(d);
     } else if (d.overlay === 'ad') {
-      // 广告独占全屏：避免底层面板的文字（Label 层在 Graphics 之上）透出来
-      this.drawAd(d);
+      if (d.adReal) {
+        // 真实 wx 广告由原生层全屏覆盖：底层只渲染冻结的游戏 HUD，不画模拟广告面板
+        this.drawPlaying(d);
+      } else {
+        // 模拟广告独占全屏：避免底层面板的文字（Label 层在 Graphics 之上）透出来
+        this.drawAd(d);
+      }
     } else {
       // 弹窗/暂停等模态页面：不再绘制游戏内 HUD，避免文字浮在面板上
       const modal = d.state === 'paused' || d.state === 'dead' || d.state === 'fail'
-        || d.overlay === 'character' || d.overlay === 'bag' || d.overlay === 'reward';
+        || d.overlay === 'character' || d.overlay === 'bag' || d.overlay === 'reward'
+        || d.overlay === 'upgrade' || d.overlay === 'daily' || d.overlay === 'rank';
       if (!modal) this.drawPlaying(d);
       if (d.state === 'paused') this.drawPause(d);
       if (d.state === 'dead') this.drawDead(d);
@@ -617,6 +748,9 @@ export class Hud {
       if (d.overlay === 'character') this.drawChar(d);
       if (d.overlay === 'bag') this.drawBag(d);
       if (d.overlay === 'reward') this.drawReward(d);
+      if (d.overlay === 'upgrade') this.drawUpgrade(d);
+      if (d.overlay === 'daily') this.drawDaily(d);
+      if (d.overlay === 'rank') this.drawRank(d);
     }
     this.p.end();
   }
@@ -933,6 +1067,9 @@ export class Hud {
     this.drawMusicButton();
     this.drawShareButton(d);
     this.drawLegendButton(d);
+    this.drawMechButton(d);
+    this.drawUpgradeButton(d);
+    this.drawDailyButton(d);
     this.drawChestHint(d);
     this.drawBossArrows(d);
     this.drawDmgTexts(d);
@@ -941,6 +1078,7 @@ export class Hud {
     this.drawArenaBossBar(d);
     this.drawCoinPanel(d);
     this.drawCoinFlies(d);
+    this.drawMechBar(d);
     this.drawToasts(d);
     this.drawNextWaveBtn(d); // 自由时间按钮绘制在提示条之上，保证可点区域不被遮挡
 
@@ -1962,6 +2100,542 @@ export class Hud {
     }
   }
 
+  /** v2.9 机甲按钮：六边形能量框 + 旋转微光 + 双层进度环 + 广告小徽标 */
+  private drawMechButton(d: HudData): void {
+    if (d.state !== 'playing' || d.overlay !== 'none') return;
+    const m = d.mech;
+    if (!m) return;
+    const p = this.p;
+    const u = this.u;
+    const b = this.mechBtn;
+    const active = m.active > 0;
+    const ready = !active && m.cd <= 0 && (m.charge >= 100 || m.charges > 0);
+    const color = active ? '#FFC107' : '#4DD0E1';
+    const accent = active ? '#FF8A65' : '#18FFFF';
+    const pulse = 0.5 + 0.5 * Math.sin(d.time * 4.0);
+
+    // 外发光 + 深色底座
+    if (ready || active) p.glow(b.x, b.y, b.r * 2.0, color, 0.14 + 0.16 * pulse);
+    p.circle(b.x, b.y + 1.5 * u, b.r + 1.5 * u, 'rgba(0,0,0,0.42)');
+    p.circle(b.x, b.y, b.r, 'rgba(6, 16, 26, 0.88)');
+
+    // 旋转六边形能量框
+    const hexOuter: number[][] = [];
+    const hexInner: number[][] = [];
+    for (let i = 0; i < 6; i++) {
+      const a = -Math.PI / 2 + i * Math.PI / 3 + d.time * 0.22;
+      hexOuter.push([b.x + Math.cos(a) * (b.r - 0.8 * u), b.y + Math.sin(a) * (b.r - 0.8 * u)]);
+      hexInner.push([b.x + Math.cos(a) * (b.r - 2.4 * u), b.y + Math.sin(a) * (b.r - 2.4 * u)]);
+    }
+    p.poly(hexInner, 'rgba(255,255,255,0.035)');
+    p.polyStroke(hexOuter, ready || active ? color : 'rgba(255,255,255,0.22)', 1.4 * u, true);
+    p.polyStroke(hexInner, 'rgba(255,255,255,0.09)', 2.4 * u, true);
+
+    // 进度环（充能 / 剩余时间）
+    const ratio = active ? Math.max(0, Math.min(1, m.active / 30)) : Math.min(1, m.charge / 100);
+    if (ratio > 0.005) {
+      const rr = b.r - 3.4 * u;
+      p.ellStroke(b.x, b.y, rr, rr, 0, color, 3.2 * u,
+        ready || active ? 0.95 : 0.85, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * ratio, false);
+      // 环头亮点 + 内圈淡光
+      const end = -Math.PI / 2 + Math.PI * 2 * ratio;
+      p.circle(b.x + Math.cos(end) * rr, b.y + Math.sin(end) * rr, 1.8 * u, accent);
+      p.ellStroke(b.x, b.y, rr, rr, 0, accent, 1 * u, 0.16, -Math.PI / 2, end, false);
+    }
+
+    this.drawMechIcon(b.x, b.y - 2 * u, b.r * 0.6, color, ready || active, d.time, accent);
+
+    if (active) {
+      p.text(`${Math.ceil(m.active)}s`, b.x, b.y + 11.5 * u, {
+        size: 7 * u, color: '#FFF3C4', align: 'center', stroke: 'rgba(0,0,0,0.7)', strokeWidth: 2,
+      });
+    } else if (m.cd > 0) {
+      p.text(`${m.cd.toFixed(1)}`, b.x, b.y + 11.5 * u, {
+        size: 7.5 * u, color: '#FFFFFF', align: 'center', stroke: 'rgba(0,0,0,0.7)', strokeWidth: 2,
+      });
+    } else if (m.charge < 100 && m.charges <= 0) {
+      p.text(`${Math.floor(m.charge)}%`, b.x, b.y + 11.5 * u, {
+        size: 6.5 * u, color: 'rgba(255,255,255,0.72)', align: 'center',
+      });
+    }
+
+    // 已有广告次数：左上角徽标
+    if (m.charges > 0 && !active) {
+      const cx = b.x - b.r * 0.82;
+      const cy = b.y - b.r * 0.82;
+      p.circle(cx, cy, 7.6 * u, 'rgba(0,0,0,0.35)');
+      p.circle(cx, cy, 6.8 * u, color);
+      p.circleStroke(cx, cy, 6.8 * u, 'rgba(255,255,255,0.7)', 1);
+      p.text(`${m.charges}`, cx, cy + 0.5 * u, {
+        size: 8 * u, color: '#04222A', align: 'center',
+      });
+    }
+
+    // 右下角广告小徽标：仅未充满、无次数、非冷却时出现
+    if (!active && m.cd <= 0 && m.charge < 100 && m.charges <= 0) {
+      const a = this.mechAdBtn;
+      const ax = a.x + a.w / 2;
+      const ay = a.y + a.h / 2;
+      const hot = 0.5 + 0.5 * Math.sin(d.time * 3 + 1);
+      const rr = a.w * 0.5;
+      p.circle(ax, ay + 1.5 * u, rr, 'rgba(0,0,0,0.35)');
+      p.circle(ax, ay, rr, `rgba(255, 193, 7, ${(0.26 + 0.14 * hot).toFixed(3)})`);
+      p.circleStroke(ax, ay, rr, 'rgba(255, 213, 79, 0.9)', 1);
+      p.text('▶', ax + 0.6 * u, ay + 0.8 * u, {
+        size: 7.5 * u, color: '#FFF3C4', align: 'center',
+      });
+    }
+  }
+
+  /** 机甲头盔 + 天线 + 双肩炮矢量图标（带面罩流光） */
+  private drawMechIcon(x: number, y: number, r: number, color: string, bright: boolean, t: number, accent = '#18FFFF'): void {
+    const p = this.p;
+    const s = r;
+    p.glow(x, y, s * 1.5, bright ? accent : color, bright ? 0.34 : 0.15);
+
+    // 双肩炮
+    p.rect(x - s * 1.14, y - s * 0.02, s * 0.20, s * 0.50, bright ? '#26C6DA' : '#37474F');
+    p.rect(x + s * 0.94, y - s * 0.02, s * 0.20, s * 0.50, bright ? '#26C6DA' : '#37474F');
+    p.rect(x - s * 1.14, y + s * 0.36, s * 0.20, s * 0.12, bright ? accent : '#546E7A');
+    p.rect(x + s * 0.94, y + s * 0.36, s * 0.20, s * 0.12, bright ? accent : '#546E7A');
+
+    // 天线
+    p.rect(x - 0.05 * s, y - s * 1.30, s * 0.10, s * 0.40, bright ? color : '#546E7A');
+    p.circle(x, y - s * 1.30, s * 0.10, bright ? '#FFD54F' : '#78909C');
+
+    // 头盔主体（八边形）
+    const helmet: number[][] = [
+      [x - s * 0.78, y - s * 0.26], [x - s * 0.58, y - s * 0.76], [x, y - s * 0.94],
+      [x + s * 0.58, y - s * 0.76], [x + s * 0.78, y - s * 0.26],
+      [x + s * 0.52, y + s * 0.40], [x, y + s * 0.60], [x - s * 0.52, y + s * 0.40],
+    ];
+    p.poly(helmet, 'rgba(14, 26, 38, 0.96)');
+    p.polyStroke(helmet, color, Math.max(1, s * 0.09), true);
+    // 顶部高光
+    p.poly([
+      [x - s * 0.42, y - s * 0.68], [x, y - s * 0.86],
+      [x + s * 0.42, y - s * 0.68], [x, y - s * 0.54],
+    ], 'rgba(255,255,255,0.14)');
+
+    // 面罩
+    const visor: number[][] = [
+      [x - s * 0.48, y - s * 0.24], [x + s * 0.48, y - s * 0.24],
+      [x + s * 0.34, y + s * 0.14], [x - s * 0.34, y + s * 0.14],
+    ];
+    p.poly(visor, bright ? '#0E2A33' : '#2A3B47');
+    p.polyStroke(visor, bright ? accent : '#546E7A', Math.max(1, s * 0.05), true);
+
+    // 双目横光（呼吸闪烁）
+    const glowA = 0.55 + 0.45 * Math.sin(t * 5);
+    p.rect(x - s * 0.38, y - s * 0.13, s * 0.76, s * 0.11,
+      bright ? `rgba(255,255,255,${glowA.toFixed(2)})` : 'rgba(120,144,156,0.85)');
+    if (bright) p.rect(x - s * 0.38, y - s * 0.13, s * 0.76, s * 0.04, accent);
+
+    // 下颚散热格
+    p.rect(x - s * 0.20, y + s * 0.22, s * 0.40, s * 0.05, bright ? 'rgba(24,255,255,0.55)' : 'rgba(120,144,156,0.5)');
+  }
+
+  /** 机甲进行中的顶部能量条（六边形端饰 + 流光，最后 5 秒转橙红闪烁） */
+  private drawMechBar(d: HudData): void {
+    const m = d.mech;
+    if (!m || m.active <= 0 || d.state !== 'playing') return;
+    const p = this.p;
+    const u = this.u;
+    const w = 200 * u;
+    const h = 18 * u;
+    const x = (d.w - w) / 2;
+    const y = 76 * u + this.safeTop;
+    const ratio = Math.max(0, Math.min(1, m.active / 30));
+    const low = m.active <= 5;
+    const blink = low ? 0.55 + 0.45 * Math.sin(d.time * 12) : 1;
+    const main = low ? '#FF7043' : '#4DD0E1';
+    const accent = low ? '#FFAB91' : '#18FFFF';
+
+    // 外发光 + 玻璃底
+    p.glow(d.w / 2, y + h / 2, w * 0.55, main, low ? 0.16 * blink : 0.12);
+    p.fillRR(x, y, w, h, h / 2, 'rgba(5, 14, 22, 0.82)');
+    p.strokeRR(x, y, w, h, h / 2, low ? 'rgba(255, 112, 67, 0.95)' : 'rgba(77, 208, 225, 0.9)', 1.4 * u);
+
+    // 能量填充 + 高光
+    if (ratio > 0.01) {
+      const fw = (w - 4 * u) * ratio;
+      p.fillRR(x + 2 * u, y + 2 * u, fw, h - 4 * u, (h - 4 * u) / 2,
+        low ? `rgba(255, 112, 67, ${(0.80 * blink).toFixed(2)})` : 'rgba(77, 208, 225, 0.78)');
+      if (fw > 8 * u) {
+        p.fillRR(x + 5 * u, y + 3.6 * u, fw - 6 * u, 2.4 * u, 1.2 * u, 'rgba(255,255,255,0.32)');
+      }
+    }
+
+    // 两端六边形端饰
+    const capX = [x + 8 * u, x + w - 8 * u];
+    for (const cx of capX) {
+      const cap: number[][] = [];
+      for (let i = 0; i < 6; i++) {
+        const a = -Math.PI / 2 + i * Math.PI / 3;
+        cap.push([cx + Math.cos(a) * 4.2 * u, y + h / 2 + Math.sin(a) * 4.2 * u]);
+      }
+      p.poly(cap, low ? 'rgba(255,138,101,0.85)' : 'rgba(24,255,255,0.85)');
+      p.polyStroke(cap, 'rgba(255,255,255,0.55)', 0.8 * u, true);
+    }
+
+    // 图标
+    this.drawMechIcon(x + 22 * u, y + h / 2, 4.4 * u, accent, true, d.time, accent);
+
+    p.text(`机甲形态 ${m.active.toFixed(1)}s`, d.w / 2 + 6 * u, y + 4.5 * u, {
+      size: 9 * u, color: '#E0F7FA', align: 'center', stroke: 'rgba(0,0,0,0.65)', strokeWidth: 2,
+    });
+  }
+
+  /** v3.0 金币成长入口按钮：机甲按钮正下方 */
+  private drawUpgradeButton(d: HudData): void {
+    if (d.state !== 'playing' || d.overlay !== 'none') return;
+    const u = this.u;
+    const p = this.p;
+    const b = this.upgradeBtn;
+    const hot = 0.5 + 0.5 * Math.sin(d.time * 3.2);
+    p.glow(b.x, b.y, b.r * 1.9, '#FFD54F', 0.10 + 0.05 * hot);
+    p.circle(b.x, b.y + 1.2 * u, b.r + 1.2 * u, 'rgba(0,0,0,0.4)');
+    p.circle(b.x, b.y, b.r, 'rgba(26, 20, 6, 0.9)');
+    p.circleStroke(b.x, b.y, b.r, 'rgba(255, 213, 79, 0.85)', 1.3 * u);
+    p.circleStroke(b.x, b.y, b.r - 2.2 * u, 'rgba(255, 255, 255, 0.08)', 2 * u);
+    this.drawCoinIcon(b.x, b.y - 2.5 * u, b.r * 0.52);
+    p.text('成长', b.x, b.y + b.r * 0.66, {
+      size: 6.5 * u, color: '#FFE9A8', align: 'center', stroke: 'rgba(0,0,0,0.6)', strokeWidth: 2,
+    });
+  }
+
+  /** v3.0 金币成长面板：攻击 / 生命 / 暴击 / 移速 四条永久升级 */
+  private drawUpgrade(d: HudData): void {
+    const u = this.u;
+    const W = this.W;
+    const H = this.H;
+    const p = this.p;
+
+    p.rect(0, 0, W, H, 'rgba(4, 8, 14, 0.74)');
+    const pw = Math.min(W * 0.9, 330 * u);
+    const rowH = 56 * u;
+    const headH = 104 * u;
+    const footH = 30 * u;
+    const rows = d.upgrades.length;
+    const ph = headH + rows * rowH + footH;
+    const px = W / 2 - pw / 2;
+    const py = Math.max(this.safeTop + 8 * u, (H - ph) / 2);
+
+    p.fillRR(px, py, pw, ph, 18 * u, 'rgba(13, 17, 23, 0.97)');
+    p.strokeRR(px, py, pw, ph, 18 * u, 'rgba(255, 213, 79, 0.38)', 1.2 * u);
+    p.glow(W / 2, py + 30 * u, 90 * u, '#FFD54F', 0.16);
+
+    p.text('金币成长', W / 2, py + 24 * u, { size: 19 * u, color: '#FFE082', align: 'center' });
+    p.text('永久生效 · 每一局都更强', W / 2, py + 42 * u, {
+      size: 8.5 * u, color: 'rgba(255,255,255,0.45)', align: 'center',
+    });
+
+    // 金币余额
+    const cy = py + 66 * u;
+    p.fillRR(px + 18 * u, cy - 12 * u, 86 * u, 24 * u, 12 * u, 'rgba(255, 213, 79, 0.10)');
+    p.strokeRR(px + 18 * u, cy - 12 * u, 86 * u, 24 * u, 12 * u, 'rgba(255, 213, 79, 0.35)', 1);
+    this.drawCoinIcon(px + 32 * u, cy, 7.4 * u);
+    p.text(fmtCoins(d.coins), px + 44 * u, cy, {
+      size: 13 * u, color: '#FFE082', align: 'left', stroke: '#3E2A00', strokeWidth: 3 * u,
+    });
+
+    // 关闭按钮
+    this.upgCloseBtn = { x: px + pw - 40 * u, y: py + 10 * u, w: 28 * u, h: 28 * u, id: 'closeUpgrade' };
+    p.fillRR(this.upgCloseBtn.x, this.upgCloseBtn.y, this.upgCloseBtn.w, this.upgCloseBtn.h, 8 * u,
+      'rgba(255,255,255,0.10)');
+    p.text('✕', this.upgCloseBtn.x + 14 * u, this.upgCloseBtn.y + 14 * u, {
+      size: 13 * u, color: 'rgba(255,255,255,0.8)', align: 'center',
+    });
+
+    this.upgRows = [];
+    d.upgrades.forEach((it, i) => {
+      const rh = rowH - 8 * u;
+      const y = py + headH - 10 * u + i * rowH;
+      const rx = px + 14 * u;
+      const rw = pw - 28 * u;
+      p.fillRR(rx, y, rw, rh, 12 * u, i % 2 === 0 ? 'rgba(255,255,255,0.05)' : 'rgba(255,255,255,0.025)');
+      p.strokeRR(rx, y, rw, rh, 12 * u, 'rgba(255,255,255,0.07)', 1);
+
+      // 图标圆
+      const icx = rx + 23 * u;
+      const icy = y + rh / 2;
+      p.circle(icx, icy, 14 * u, 'rgba(0,0,0,0.4)');
+      p.circleStroke(icx, icy, 14 * u, it.color, 1.2 * u);
+      p.text(it.icon, icx, icy - 0.5 * u, { size: 13 * u, color: it.color, align: 'center' });
+
+      // 名称 / 等级 / 效果
+      p.text(`${it.name}  Lv.${it.level}/${it.max}`, rx + 44 * u, y + 13 * u, {
+        size: 11 * u, color: '#FFFFFF', align: 'left',
+      });
+      p.text(it.desc, rx + 44 * u, y + 29 * u, {
+        size: 8.5 * u, color: it.level > 0 ? it.color : 'rgba(255,255,255,0.5)', align: 'left',
+      });
+
+      // 升级按钮
+      const maxed = it.level >= it.max;
+      const bw = 64 * u;
+      const bh = 30 * u;
+      const bx = rx + rw - bw - 9 * u;
+      const by = y + rh / 2 - bh / 2;
+      this.upgRows.push({ x: bx, y: by, w: bw, h: bh, id: `upg${i}` });
+      const enabled = !maxed && it.canBuy;
+      p.fillRR(bx, by, bw, bh, bh / 2,
+        maxed ? 'rgba(255,255,255,0.07)' : enabled ? 'rgba(255, 193, 7, 0.92)' : 'rgba(255,255,255,0.10)');
+      p.strokeRR(bx, by, bw, bh, bh / 2,
+        maxed ? 'rgba(255,255,255,0.14)' : enabled ? 'rgba(255,255,255,0.55)' : 'rgba(255,255,255,0.15)', 1);
+      const label = maxed ? '已满级' : `${it.cost}`;
+      p.text(label, bx + bw / 2, by + bh / 2, {
+        size: maxed ? 8.5 * u : 10.5 * u,
+        color: maxed ? 'rgba(255,255,255,0.5)' : enabled ? '#3A2A00' : 'rgba(255,255,255,0.45)',
+        align: 'center',
+      });
+    });
+
+    p.text('金币来自击杀与宝箱 · 失败也会累积', W / 2, py + ph - 14 * u, {
+      size: 8 * u, color: 'rgba(255,255,255,0.38)', align: 'center',
+    });
+  }
+
+  /** v3.1 每日福利入口：成长按钮正下方，有奖励时右上角红点 */
+  private drawDailyButton(d: HudData): void {
+    if (d.state !== 'playing' || d.overlay !== 'none') return;
+    const u = this.u;
+    const p = this.p;
+    const b = this.dailyBtn;
+    this.dailyClaimable = !!(d.daily && d.daily.claimable);
+    const hot = 0.5 + 0.5 * Math.sin(d.time * 3.2);
+    p.glow(b.x, b.y, b.r * 1.9, '#7BE38A', 0.10 + 0.06 * hot);
+    p.circle(b.x, b.y + 1.2 * u, b.r + 1.2 * u, 'rgba(0,0,0,0.4)');
+    p.circle(b.x, b.y, b.r, 'rgba(10, 26, 18, 0.9)');
+    p.circleStroke(b.x, b.y, b.r, 'rgba(123, 227, 138, 0.85)', 1.3 * u);
+    p.circleStroke(b.x, b.y, b.r - 2.2 * u, 'rgba(255,255,255,0.08)', 2 * u);
+
+    // 日历图标
+    const s = b.r * 0.56;
+    const cx = b.x;
+    const cy = b.y - 1.5 * u;
+    p.fillRR(cx - s * 0.9, cy - s * 0.8, s * 1.8, s * 1.6, s * 0.28, 'rgba(16, 44, 30, 0.95)');
+    p.strokeRR(cx - s * 0.9, cy - s * 0.8, s * 1.8, s * 1.6, s * 0.28, '#7BE38A', Math.max(1, s * 0.14));
+    p.rect(cx - s * 0.9, cy - s * 0.62, s * 1.8, s * 0.3, '#7BE38A');
+    p.rect(cx - s * 0.5, cy - s * 1.0, s * 0.16, s * 0.4, '#7BE38A');
+    p.rect(cx + s * 0.34, cy - s * 1.0, s * 0.16, s * 0.4, '#7BE38A');
+    p.polyStroke([
+      [cx - s * 0.42, cy + s * 0.18], [cx - s * 0.08, cy + s * 0.5], [cx + s * 0.5, cy - s * 0.16],
+    ], '#B9F6CA', Math.max(1, s * 0.2));
+
+    if (this.dailyClaimable) {
+      p.glow(b.x + b.r * 0.7, b.y - b.r * 0.7, 10 * u, '#FF5252', 0.4 * (0.6 + 0.4 * hot));
+      p.circle(b.x + b.r * 0.7, b.y - b.r * 0.7, 4.6 * u, '#FF5252');
+      p.circleStroke(b.x + b.r * 0.7, b.y - b.r * 0.7, 4.6 * u, 'rgba(255,255,255,0.85)', 1);
+    }
+  }
+
+  /** v3.1 每日福利面板：7 天签到 + 三条每日任务 */
+  private drawDaily(d: HudData): void {
+    const dd = d.daily;
+    if (!dd) return;
+    const u = this.u;
+    const W = this.W;
+    const H = this.H;
+    const p = this.p;
+
+    p.rect(0, 0, W, H, 'rgba(4, 8, 14, 0.74)');
+    const pw = Math.min(W * 0.92, 340 * u);
+    const headH = 152 * u;
+    const taskH = 52 * u;
+    const footH = 24 * u;
+    const ph = headH + dd.tasks.length * taskH + footH;
+    const px = W / 2 - pw / 2;
+    const py = Math.max(this.safeTop + 6 * u, (H - ph) / 2);
+
+    p.fillRR(px, py, pw, ph, 18 * u, 'rgba(12, 20, 16, 0.97)');
+    p.strokeRR(px, py, pw, ph, 18 * u, 'rgba(123, 227, 138, 0.4)', 1.2 * u);
+    p.glow(W / 2, py + 28 * u, 90 * u, '#7BE38A', 0.15);
+
+    p.text('每日福利', W / 2, py + 22 * u, { size: 19 * u, color: '#B9F6CA', align: 'center' });
+    p.text(`连续签到 ${dd.streak} 天 · 每日 0 点重置`, W / 2, py + 39 * u, {
+      size: 8.5 * u, color: 'rgba(255,255,255,0.45)', align: 'center',
+    });
+
+    // 关闭按钮
+    this.dailyCloseBtn = { x: px + pw - 40 * u, y: py + 10 * u, w: 28 * u, h: 28 * u, id: 'closeDaily' };
+    p.fillRR(this.dailyCloseBtn.x, this.dailyCloseBtn.y, this.dailyCloseBtn.w, this.dailyCloseBtn.h, 8 * u,
+      'rgba(255,255,255,0.10)');
+    p.text('✕', this.dailyCloseBtn.x + 14 * u, this.dailyCloseBtn.y + 14 * u, {
+      size: 13 * u, color: 'rgba(255,255,255,0.8)', align: 'center',
+    });
+
+    // 7 天签到格子
+    const cellsY = py + 52 * u;
+    const gap = 3 * u;
+    const innerW = pw - 24 * u;
+    const cellW = (innerW - gap * 6) / 7;
+    const cellH = 40 * u;
+    const rewards = [20, 30, 40, 50, 60, 80, 120];
+    for (let i = 0; i < 7; i++) {
+      const cx = px + 12 * u + i * (cellW + gap);
+      const dayNo = i + 1;
+      const isToday = dayNo === dd.day;
+      const earned = dayNo < dd.day || (isToday && dd.checkedIn);
+      const bg = isToday
+        ? (dd.checkedIn ? 'rgba(123,227,138,0.22)' : 'rgba(255, 213, 79, 0.22)')
+        : earned ? 'rgba(123,227,138,0.10)' : 'rgba(255,255,255,0.04)';
+      const edge = isToday ? (dd.checkedIn ? '#7BE38A' : '#FFD54F') : earned ? 'rgba(123,227,138,0.5)' : 'rgba(255,255,255,0.12)';
+      p.fillRR(cx, cellsY, cellW, cellH, 8 * u, bg);
+      p.strokeRR(cx, cellsY, cellW, cellH, 8 * u, edge, isToday ? 1.3 * u : 1);
+      p.text(`第${dayNo}天`, cx + cellW / 2, cellsY + 8 * u, {
+        size: 6.5 * u, color: isToday ? '#FFFDE7' : 'rgba(255,255,255,0.55)', align: 'center',
+      });
+      p.text(`${rewards[i]}`, cx + cellW / 2, cellsY + 22 * u, {
+        size: 9.5 * u, color: isToday ? '#FFE082' : earned ? '#B9F6CA' : 'rgba(255,255,255,0.5)', align: 'center',
+      });
+      p.circle(cx + cellW / 2 + 9 * u, cellsY + 18 * u, 2 * u, earned ? '#B9F6CA' : 'rgba(255,213,79,0.7)');
+    }
+
+    // 签到按钮
+    const bw = pw - 32 * u;
+    const bx = px + 16 * u;
+    const by = cellsY + cellH + 6 * u;
+    this.dailyCheckInBtn = { x: bx, y: by, w: bw, h: 30 * u, id: 'dailyCheckIn' };
+    p.fillRR(bx, by, bw, 30 * u, 15 * u, dd.checkedIn ? 'rgba(255,255,255,0.08)' : 'rgba(255, 193, 7, 0.92)');
+    p.strokeRR(bx, by, bw, 30 * u, 15 * u, dd.checkedIn ? 'rgba(255,255,255,0.15)' : 'rgba(255,255,255,0.55)', 1);
+    p.text(dd.checkedIn ? '今日已签到 · 明天再来' : `签到领取 ${dd.checkReward} 金币`, bx + bw / 2, by + 15 * u, {
+      size: 11.5 * u, color: dd.checkedIn ? 'rgba(255,255,255,0.5)' : '#3A2A00', align: 'center',
+    });
+
+    // 每日任务
+    this.dailyTaskRows = [];
+    const t0 = py + headH - 6 * u;
+    dd.tasks.forEach((it, i) => {
+      const rh = taskH - 7 * u;
+      const y = t0 + i * taskH;
+      const rx = px + 12 * u;
+      const rw = pw - 24 * u;
+      p.fillRR(rx, y, rw, rh, 11 * u, i % 2 === 0 ? 'rgba(255,255,255,0.05)' : 'rgba(255,255,255,0.025)');
+      p.strokeRR(rx, y, rw, rh, 11 * u, 'rgba(255,255,255,0.07)', 1);
+
+      p.text(it.name, rx + 12 * u, y + 11 * u, { size: 10.5 * u, color: '#FFFFFF', align: 'left' });
+      p.text(`${Math.min(it.cur, it.need)}/${it.need}`, rx + 12 * u, y + 26 * u, {
+        size: 8.5 * u, color: it.done ? '#B9F6CA' : 'rgba(255,255,255,0.5)', align: 'left',
+      });
+      p.text(it.desc, rx + 66 * u, y + 26 * u, { size: 8.5 * u, color: 'rgba(255,255,255,0.42)', align: 'left' });
+
+      // 进度条
+      const pbarX = rx + 12 * u;
+      const pbarY = y + 37 * u;
+      const pbarW = rw - 24 * u - 74 * u;
+      const ratio = Math.max(0, Math.min(1, it.cur / it.need));
+      p.fillRR(pbarX, pbarY, pbarW, 4 * u, 2 * u, 'rgba(255,255,255,0.10)');
+      if (ratio > 0.01) p.fillRR(pbarX, pbarY, pbarW * ratio, 4 * u, 2 * u, it.claimed ? 'rgba(123,227,138,0.45)' : '#7BE38A');
+
+      const btw = 66 * u;
+      const bth = 26 * u;
+      const btx = rx + rw - btw - 8 * u;
+      const bty = y + rh / 2 - bth / 2;
+      this.dailyTaskRows.push({ x: btx, y: bty, w: btw, h: bth, id: `dailyTask${i}` });
+      const label = it.claimed ? '已领取' : it.done ? `领取 ${it.reward}` : `${it.reward} 金币`;
+      p.fillRR(btx, bty, btw, bth, bth / 2,
+        it.claimed ? 'rgba(255,255,255,0.07)' : it.done ? 'rgba(255, 193, 7, 0.92)' : 'rgba(255,255,255,0.09)');
+      p.strokeRR(btx, bty, btw, bth, bth / 2,
+        it.claimed ? 'rgba(255,255,255,0.13)' : it.done ? 'rgba(255,255,255,0.55)' : 'rgba(255,255,255,0.14)', 1);
+      p.text(label, btx + btw / 2, bty + bth / 2, {
+        size: it.done && !it.claimed ? 9.5 * u : 8.5 * u,
+        color: it.claimed ? 'rgba(255,255,255,0.45)' : it.done ? '#3A2A00' : 'rgba(255,255,255,0.5)',
+        align: 'center',
+      });
+    });
+
+    p.text('每日任务 0 点刷新 · 金币可用于「金币成长」', W / 2, py + ph - 12 * u, {
+      size: 8 * u, color: 'rgba(255,255,255,0.38)', align: 'center',
+    });
+  }
+
+  /** v3.2 战绩榜：最高纪录 + 历史前 4 局 + 分享领复活币 */
+  private drawRank(d: HudData): void {
+    const u = this.u;
+    const W = this.W;
+    const H = this.H;
+    const p = this.p;
+    const r = d.rank;
+
+    p.rect(0, 0, W, H, 'rgba(4, 8, 14, 0.74)');
+    const pw = Math.min(W * 0.9, 330 * u);
+    const ph = 292 * u;
+    const px = W / 2 - pw / 2;
+    const py = Math.max(this.safeTop + 6 * u, (H - ph) / 2);
+
+    p.fillRR(px, py, pw, ph, 18 * u, 'rgba(10, 17, 26, 0.97)');
+    p.strokeRR(px, py, pw, ph, 18 * u, 'rgba(77, 208, 225, 0.4)', 1.2 * u);
+    p.glow(W / 2, py + 26 * u, 90 * u, '#4DD0E1', 0.15);
+
+    p.text('战绩榜', W / 2, py + 22 * u, { size: 19 * u, color: '#80DEEA', align: 'center' });
+    p.text(`本机记录 ${r.runs.length}/10 · 复活币 ×${d.reviveCoins}`, W / 2, py + 39 * u, {
+      size: 8.5 * u, color: 'rgba(255,255,255,0.45)', align: 'center',
+    });
+
+    // 关闭按钮
+    this.rankCloseBtn = { x: px + pw - 40 * u, y: py + 10 * u, w: 28 * u, h: 28 * u, id: 'closeRank' };
+    p.fillRR(this.rankCloseBtn.x, this.rankCloseBtn.y, this.rankCloseBtn.w, this.rankCloseBtn.h, 8 * u,
+      'rgba(255,255,255,0.10)');
+    p.text('✕', this.rankCloseBtn.x + 14 * u, this.rankCloseBtn.y + 14 * u, {
+      size: 13 * u, color: 'rgba(255,255,255,0.8)', align: 'center',
+    });
+
+    // 最佳纪录卡片
+    const cardX = px + 14 * u;
+    const cardW = pw - 28 * u;
+    const cardY = py + 52 * u;
+    p.fillRR(cardX, cardY, cardW, 58 * u, 12 * u, 'rgba(77, 208, 225, 0.08)');
+    p.strokeRR(cardX, cardY, cardW, 58 * u, 12 * u, 'rgba(77, 208, 225, 0.28)', 1);
+    const cw = cardW / 2;
+    p.text('最高波数', cardX + cw / 2, cardY + 14 * u, {
+      size: 8.5 * u, color: 'rgba(255,255,255,0.5)', align: 'center',
+    });
+    p.text(String(r.bestWave), cardX + cw / 2, cardY + 38 * u, {
+      size: 22 * u, color: '#FFD54F', align: 'center', stroke: 'rgba(0,0,0,0.4)', strokeWidth: 2,
+    });
+    p.text('单局最高击杀', cardX + cw + cw / 2, cardY + 14 * u, {
+      size: 8.5 * u, color: 'rgba(255,255,255,0.5)', align: 'center',
+    });
+    p.text(String(r.bestKills), cardX + cw + cw / 2, cardY + 38 * u, {
+      size: 22 * u, color: '#B9F6CA', align: 'center', stroke: 'rgba(0,0,0,0.4)', strokeWidth: 2,
+    });
+
+    // 历史战绩（前 4 局）
+    p.text('历史战绩', px + 16 * u, py + 126 * u, { size: 9 * u, color: 'rgba(255,255,255,0.55)', align: 'left' });
+    const list = r.runs.slice(0, 4);
+    if (list.length === 0) {
+      p.text('还没有战绩，先去打一局吧', W / 2, py + 160 * u, {
+        size: 10 * u, color: 'rgba(255,255,255,0.4)', align: 'center',
+      });
+    }
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i];
+      const y = py + 136 * u + i * 28 * u;
+      const rx = px + 14 * u;
+      const rw = pw - 28 * u;
+      p.fillRR(rx, y, rw, 24 * u, 8 * u, i === 0 ? 'rgba(255, 213, 79, 0.12)' : 'rgba(255,255,255,0.04)');
+      if (i === 0) p.strokeRR(rx, y, rw, 24 * u, 8 * u, 'rgba(255, 213, 79, 0.4)', 1);
+      p.text(`${i + 1}`, rx + 12 * u, y + 12 * u, {
+        size: 10 * u, color: i === 0 ? '#FFD54F' : 'rgba(255,255,255,0.55)', align: 'center',
+      });
+      p.text(`第 ${it.wave} 波`, rx + 40 * u, y + 12 * u, { size: 10.5 * u, color: '#FFFFFF', align: 'left' });
+      p.text(`击杀 ${it.kills}`, rx + 120 * u, y + 12 * u, { size: 9.5 * u, color: 'rgba(255,255,255,0.65)', align: 'left' });
+      p.text(it.date ? it.date.slice(5) : '', rx + rw - 8 * u, y + 12 * u, {
+        size: 8.5 * u, color: 'rgba(255,255,255,0.4)', align: 'right',
+      });
+    }
+
+    // 分享领复活币
+    const sb = { x: px + 16 * u, y: py + ph - 46 * u, w: pw - 32 * u, h: 32 * u, id: 'rankShare' };
+    this.rankShareBtn = sb;
+    p.fillRR(sb.x, sb.y, sb.w, sb.h, 16 * u, 'rgba(255, 193, 7, 0.92)');
+    p.strokeRR(sb.x, sb.y, sb.w, sb.h, 16 * u, 'rgba(255, 255, 255, 0.55)', 1);
+    p.text('分享战绩 · 领 1 枚复活币', W / 2, sb.y + 16 * u, {
+      size: 11.5 * u, color: '#3A2A00', align: 'center',
+    });
+  }
+
   /** 通关自由时间：快捷栏上方的「下一关」按钮 + 倒计时 */
   private drawNextWaveBtn(d: HudData): void {
     if (d.freeT <= 0 || d.state !== 'playing' || d.overlay !== 'none') return;
@@ -2334,7 +3008,7 @@ export class Hud {
 
     this.p.rect(0, 0, W, H, 'rgba(40, 4, 8, 0.62)');
     const pw = 258 * u;
-    const ph = 252 * u;
+    const ph = 298 * u;
     const px = W / 2 - pw / 2;
     const py = (H - ph) / 2;
 
@@ -2350,8 +3024,24 @@ export class Hud {
     const rw = pw - 44 * u;
     const rx = W / 2 - rw / 2;
     const ry = py + 84 * u;
-    this.deadReviveBtn = { x: rx, y: ry, w: rw, h: 46 * u, id: 'adRevive' };
-    this.panelButton(this.deadReviveBtn, '看广告 · 原地复活', PINK, 16);
+    // 左：看广告复活；右：复活币复活
+    const tokenW = 92 * u;
+    const adW = rw - tokenW - 8 * u;
+    this.deadReviveBtn = { x: rx, y: ry, w: adW, h: 46 * u, id: 'adRevive' };
+    this.panelButton(this.deadReviveBtn, '看广告 · 复活', PINK, 14);
+
+    this.deadTokenBtn = { x: rx + adW + 8 * u, y: ry, w: tokenW, h: 46 * u, id: 'tokenRevive' };
+    const haveToken = d.reviveCoins > 0;
+    this.p.fillRR(this.deadTokenBtn.x, ry, tokenW, 46 * u, 10 * u,
+      haveToken ? 'rgba(255, 193, 7, 0.20)' : 'rgba(255,255,255,0.07)');
+    this.p.strokeRR(this.deadTokenBtn.x, ry, tokenW, 46 * u, 10 * u,
+      haveToken ? 'rgba(255, 213, 79, 0.75)' : 'rgba(255,255,255,0.15)', 1.2 * u);
+    this.p.text(haveToken ? `复活币 ×${d.reviveCoins}` : '无复活币', this.deadTokenBtn.x + tokenW / 2, ry + 17 * u, {
+      size: 11 * u, color: haveToken ? '#FFD54F' : 'rgba(255,255,255,0.45)', align: 'center',
+    });
+    this.p.text(haveToken ? '原地复活' : '分享获取', this.deadTokenBtn.x + tokenW / 2, ry + 32 * u, {
+      size: 7.5 * u, color: haveToken ? 'rgba(255,255,255,0.72)' : 'rgba(255,255,255,0.35)', align: 'center',
+    });
 
     const hy = ry + 58 * u;
     this.deadRestartBtn = { x: rx, y: hy, w: rw, h: 38 * u, id: 'restart' };
@@ -2361,8 +3051,26 @@ export class Hud {
       size: 13 * u, color: 'rgba(255,255,255,0.88)', align: 'center',
     });
 
-    this.p.text('复活后保留装备与当前波次，不限次数', W / 2, py + ph - 18 * u, {
-      size: 9 * u, color: 'rgba(255,255,255,0.42)', align: 'center',
+    // v3.0 金币成长 / v3.2 战绩榜：并排两个入口
+    const gy = hy + 48 * u;
+    const halfW = (rw - 8 * u) / 2;
+    this.deadUpgradeBtn = { x: rx, y: gy, w: halfW, h: 34 * u, id: 'openUpgrade' };
+    this.p.fillRR(rx, gy, halfW, 34 * u, 10 * u, 'rgba(255, 193, 7, 0.16)');
+    this.p.strokeRR(rx, gy, halfW, 34 * u, 10 * u, 'rgba(255, 213, 79, 0.55)', 1);
+    this.p.text('金币成长', rx + halfW / 2, gy + 17 * u, {
+      size: 11.5 * u, color: '#FFD54F', align: 'center',
+    });
+
+    const rkx = rx + halfW + 8 * u;
+    this.deadRankBtn = { x: rkx, y: gy, w: halfW, h: 34 * u, id: 'openRank' };
+    this.p.fillRR(rkx, gy, halfW, 34 * u, 10 * u, 'rgba(77, 208, 225, 0.14)');
+    this.p.strokeRR(rkx, gy, halfW, 34 * u, 10 * u, 'rgba(77, 208, 225, 0.55)', 1);
+    this.p.text('战绩榜', rkx + halfW / 2, gy + 17 * u, {
+      size: 11.5 * u, color: '#80DEEA', align: 'center',
+    });
+
+    this.p.text('复活后保留装备与当前波次 · 分享可换复活币', W / 2, py + ph - 16 * u, {
+      size: 8.5 * u, color: 'rgba(255,255,255,0.42)', align: 'center',
     });
   }
 
@@ -2374,7 +3082,7 @@ export class Hud {
 
     this.p.rect(0, 0, W, H, 'rgba(30, 18, 4, 0.62)');
     const pw = 258 * u;
-    const ph = 226 * u;
+    const ph = 274 * u;
     const px = W / 2 - pw / 2;
     const py = (H - ph) / 2;
 
@@ -2398,6 +3106,12 @@ export class Hud {
     this.p.fillRR(rx, hy, rw, 36 * u, 10 * u, 'rgba(255, 255, 255, 0.10)');
     this.p.strokeRR(rx, hy, rw, 36 * u, 10 * u, 'rgba(255, 255, 255, 0.18)', 1);
     this.p.text('回主界面', W / 2, hy + 18 * u, { size: 13 * u, color: 'rgba(255,255,255,0.88)', align: 'center' });
+
+    const ky = hy + 44 * u;
+    this.failRankBtn = { x: rx, y: ky, w: rw, h: 34 * u, id: 'openRank' };
+    this.p.fillRR(rx, ky, rw, 34 * u, 10 * u, 'rgba(77, 208, 225, 0.14)');
+    this.p.strokeRR(rx, ky, rw, 34 * u, 10 * u, 'rgba(77, 208, 225, 0.55)', 1);
+    this.p.text('查看战绩榜', W / 2, ky + 17 * u, { size: 12 * u, color: '#80DEEA', align: 'center' });
   }
 
   // ---------------- 人物栏（传奇式：人物居中，装备槽绕四周） ----------------

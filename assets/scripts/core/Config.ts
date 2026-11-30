@@ -26,6 +26,7 @@ export const CFG = {
     revive: 'adunit-4c682a98c0c5ed45',   // 死亡复活
     chest: 'adunit-4c682a98c0c5ed45',    // 宝箱加开
     ult: 'adunit-4c682a98c0c5ed45',      // 大招解锁（3 次）
+    mech: 'adunit-4c682a98c0c5ed45',     // 机甲变身次数
     // 激励广告2：养成与解锁
     equip: 'adunit-a781cb0ff398bc70',    // 角色面板领装备
     bag: 'adunit-a781cb0ff398bc70',      // 物品栏图鉴领装备

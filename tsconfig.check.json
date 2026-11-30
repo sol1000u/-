@@ -23,5 +23,14 @@
     "moduleResolution": "node",
     "noEmit": true,
     "forceConsistentCasingInFileNames": true
-  }
+  },
+  "exclude": [
+    "tests",
+    "build",
+    "library",
+    "temp",
+    "profiles",
+    "settings",
+    "node_modules"
+  ]
 }

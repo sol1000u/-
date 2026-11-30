@@ -1,7 +1,7 @@
 // 激励视频广告封装：AdService（Promise 接口，双模式）+ 旧版回调接口
 import CFG from './Config';
 
-export type AdScene = 'legend' | 'revive' | 'chest' | 'equip' | 'skin' | 'bag' | 'map' | 'ult';
+export type AdScene = 'legend' | 'revive' | 'chest' | 'equip' | 'skin' | 'bag' | 'map' | 'ult' | 'mech';
 
 export interface AdResult {
   status: 'rewarded' | 'closed' | 'unavailable'; // 看完 / 中途关闭 / 广告不可用

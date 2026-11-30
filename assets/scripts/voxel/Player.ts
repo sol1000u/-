@@ -22,6 +22,8 @@ export class Player {
   pitch = 0.06;
   onGround = false;
   inWater = false;
+  /** v3.0 金币养成：移动速度倍率（默认 1） */
+  speedMul = 1;
   private coyote = 0;
 
   readonly hw = 0.3;
@@ -90,7 +92,7 @@ export class Player {
       tz /= len;
     }
 
-    const speed = this.inWater ? WATER_SPEED : sprint ? SPRINT_SPEED : WALK_SPEED;
+    const speed = (this.inWater ? WATER_SPEED : sprint ? SPRINT_SPEED : WALK_SPEED) * this.speedMul;
     const control = this.onGround || this.inWater ? 1 : 0.45;
     const k = 1 - Math.exp(-12 * dt * control);
     this.vel.x += (tx * speed - this.vel.x) * k;

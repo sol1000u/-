@@ -37,6 +37,19 @@ import { buildBoxesMesh, getVoxGhostMaterial, getVoxMaterial, type BoxDef } from
 import { AD_MOCK_SECONDS, AD_MOCK_SECONDS_ULT, AdService, disposeAds, interstitialIntervalMs, preloadAds, setNativeAdVisible, showInterstitialLater, type AdResult, type AdScene } from './core/Ad';
 import { initShare, saveSharePoster, shareToFriend } from './core/Share';
 import { initGameClub, setGameClubVisible } from './core/GameClub';
+import {
+  UPGRADE_DEFS, atkMul, critBonus, hpBonus, loadUpgrades, saveUpgrades, speedMul, upgradeCost,
+  type UpgradeSave,
+} from './game/Upgrades';
+import {
+  DAILY_TASKS, checkInDay, checkedInToday, claimTask, doCheckIn, isTaskClaimed, loadDaily,
+  rolloverDaily, saveDaily, taskProgress, todayCheckInReward, todayStr,
+  type DailySave,
+} from './game/Daily';
+import {
+  grantShareRevive, loadRevive, useReviveCoin, type ReviveSave,
+} from './game/Revive';
+import { loadRank, recordRun, type RankSave } from './game/Rank';
 
 const { ccclass } = _decorator;
 
@@ -54,8 +67,14 @@ const KEY = {
 
 type GameState = 'loading' | 'menu' | 'playing' | 'paused' | 'dead' | 'fail';
 
-const BASE_HP = 100;
-const MAX_ALIVE_MOBS = 22;
+/** v2.9 平衡：玩家基础血量上调，容错更高 */
+const BASE_HP = 190;
+/** v2.9 平衡：同屏小怪上限提高，方便玩家大杀四方 */
+const MAX_ALIVE_MOBS = 34;
+/** v2.9 平衡：怪物最终伤害全局系数（越低越轻松） */
+const MOB_DMG_MUL = 0.5;
+/** v2.9 平衡：玩家攻击力全局系数（越高越爽） */
+const PLAYER_ATK_MUL = 1.7;
 
 /** v2.5 大招：三个技能各自充能，击杀可加速 */
 type UltId = 'meteor' | 'thunder' | 'frost';
@@ -211,6 +230,52 @@ export class GameRoot extends Component {
   /** 大招 3D 特效节点 */
   private ultFxList: Array<{ node: Node; t: number; ttl: number; tick: (n: Node, p: number) => void }> = [];
 
+  // ---------------- v2.8 机甲模式 ----------------
+  /** 充能速度（%/s），约 72 秒自然充满 */
+  private static readonly MECH_RATE = 1.4;
+  /** 持续时间（秒） */
+  private static readonly MECH_DURATION = 30;
+  /** 水平移速（m/s） */
+  private static readonly MECH_FLY_SPEED = 7.5;
+  /** 充能 0~100 */
+  private mechCharge = 0;
+  /** 广告获得的变身次数（可叠加） */
+  private mechCharges = 0;
+  /** 机甲剩余时间（>0 表示变身中） */
+  private mechActive = 0;
+  /** 变身结束后的短冷却 */
+  private mechCd = 0;
+  /** 机甲 3D 模型（挂在 world.root，逐帧跟随玩家） */
+  private mechNode: Node | null = null;
+  /** 飞行尾焰计时 */
+  private jetAcc = 0;
+  /** 导弹冷却 */
+  private missileCd = 0;
+  /** 飞行中的导弹 */
+  private missiles: Array<{ node: Node; x: number; y: number; z: number; vx: number; vy: number; vz: number; ttl: number }> = [];
+  /** 激光光束节点（复用） */
+  private laserNode: Node | null = null;
+  /** 激光伤害节拍 */
+  private laserTick = 0;
+  /** 是否正在发射激光 */
+  private laserOn = false;
+  /** 攻击键按住时长（秒），超过 0.45s 转激光 */
+  private attackHoldT = 0;
+  /** 按住攻击的触摸 ID */
+  private attackTouchId = -1;
+  /** 变身前的视角（-1 表示未记录），结束后恢复 */
+  private mechPrevView = -1;
+  /** 导弹尾迹粒子计时 */
+  private missileTrailT = 0;
+  /** 激光音效节流 */
+  private laserSfxT = 0;
+  /** 激光炮口粒子节流 */
+  private laserMuzzleT = 0;
+  /** 上一帧是否在飞行（用于起飞音效） */
+  private jetWasFlying = false;
+  /** 充能满提示音是否已播放 */
+  private mechReadyPinged = false;
+
   private equip: Record<SlotId, EquipDef | null> = {
     weapon: null, helmet: null, armor: null, ring: null, tool: null,
   };
@@ -266,6 +331,15 @@ export class GameRoot extends Component {
   // ---------------- 金币 ----------------
   /** 累计金币（本地存档） */
   private coins = 0;
+  /** v3.0 金币永久成长等级（本地存档） */
+  private upg: UpgradeSave = loadUpgrades();
+  /** v3.1 每日任务与签到（本地存档） */
+  private daily: DailySave = loadDaily();
+  private dailyDirty = false;
+  /** v3.2 复活币与战绩榜（本地存档） */
+  private revive: ReviveSave = loadRevive();
+  private rank: RankSave = loadRank();
+  private runRecorded = false;
   private static readonly COIN_STORAGE_KEY = 'dogcat_coins_v1';
   /** 拾取金币时的 HUD 飞行特效（世界坐标已换算到 HUD 坐标） */
   private coinFlies: Array<{ x0: number; y0: number; t: number; ttl: number; value: number }> = [];
@@ -322,9 +396,17 @@ export class GameRoot extends Component {
   private bgmIdx = 0;              // 当前列表曲目序号
   private bgmCtx = '';             // 当前音频场景 key（state+mode）
   private static readonly AUDIO_STORAGE_KEY = 'dogcat_audio_v1';
-  /** 微信分包名（assets/subpkg_audio，存放 BGM，降低主包体积） */
+  /** 微信分包名（assets/subpkg_audio，存放音效与 BGM，降低主包体积） */
   private static readonly BGM_BUNDLE = 'subpkg_audio';
   private static readonly BGM_NAMES = ['bgm_menu', 'bgm_game', 'bgm_explore', 'bgm_battle'];
+  /** 高频短音效留在主包：开局立即可用，不依赖分包下载完成 */
+  private static readonly HOT_SFX = ['sfx_hit', 'sfx_hurt', 'sfx_pickup', 'sfx_swing'];
+  /** 其余音效（含环境音）放在分包 */
+  private static readonly BUNDLE_SFX = [
+    'ambient', 'sfx_start', 'sfx_switch', 'sfx_chest', 'sfx_win',
+    'sfx_golem', 'sfx_bee', 'sfx_snow', 'sfx_roar',
+    'sfx_mech_on', 'sfx_mech_off', 'sfx_missile', 'sfx_boom', 'sfx_laser',
+  ];
   /** 游戏圈按钮当前显隐（null = 尚未同步过） */
   private clubVisible: boolean | null = null;
 
@@ -461,34 +543,44 @@ export class GameRoot extends Component {
       this.bgmIdx++;
       this.playBgmCurrent();
     });
-    // 主包内音频（环境音 + 音效）
-    const NAMES = [
-      'ambient',
-      'sfx_start', 'sfx_swing', 'sfx_hit', 'sfx_hurt',
-      'sfx_pickup', 'sfx_switch', 'sfx_chest', 'sfx_win',
-      // v2.5 新怪物攻击音效：铁傀儡重击 / 杀人蜂突刺 / 雪傀儡投雪
-      'sfx_golem', 'sfx_bee', 'sfx_snow',
-      // v2.6 恐龙吼叫
-      'sfx_roar',
-    ];
-    for (const n of NAMES) {
+    // 高频短音效留在主包：保证开局与分包下载期间也有打击手感
+    for (const n of GameRoot.HOT_SFX) {
       resources.load(`audio/${n}`, AudioClip, (err, clip) => {
         if (err || !clip) return;
         this.clips[n] = clip;
-        // 资源晚到时补播当前 BGM
-        if (!this.musicSrc.playing && this.musicOn) this.playBgmCurrent();
       });
     }
-    // BGM 放在微信分包 subpkg_audio 中，减少主包体积（主包 ≤4MB）
+    // 其余音效 + BGM 统一在分包 subpkg_audio（控制主包 ≤4MB）
+    this.loadAudioBundle(0);
+  }
+
+  /** 加载音频分包：失败告警并重试一次，避免静默无声 */
+  private loadAudioBundle(attempt: number): void {
     assetManager.loadBundle(GameRoot.BGM_BUNDLE, (err, bundle) => {
-      if (err || !bundle) return;
-      for (const n of GameRoot.BGM_NAMES) {
-        bundle.load(`audio/${n}`, AudioClip, (e, clip) => {
-          if (e || !clip) return;
-          this.clips[n] = clip;
-          if (!this.musicSrc.playing && this.musicOn) this.playBgmCurrent();
-        });
+      if (err || !bundle) {
+        console.warn('[audio] 分包加载失败', GameRoot.BGM_BUNDLE, err);
+        if (attempt < 1 && this.node && this.node.isValid) {
+          setTimeout(() => {
+            if (this.node && this.node.isValid) this.loadAudioBundle(attempt + 1);
+          }, 1500);
+        } else {
+          console.warn('[audio] 分包重试失败，本局缺少分包音效');
+        }
+        return;
       }
+      const names = [...GameRoot.BUNDLE_SFX, ...GameRoot.BGM_NAMES];
+      // 先整目录预下载（一次批处理），再逐个 load（命中缓存，几乎无耗时）
+      bundle.preloadDir('audio', AudioClip, (perr) => {
+        if (perr) console.warn('[audio] preloadDir 失败，改为逐个加载', perr);
+        for (const n of names) {
+          bundle.load(`audio/${n}`, AudioClip, (e, clip) => {
+            if (e || !clip) return;
+            this.clips[n] = clip;
+            // 资源晚到时补播当前 BGM
+            if (!this.musicSrc.playing && this.musicOn) this.playBgmCurrent();
+          });
+        }
+      });
     });
   }
 
@@ -514,13 +606,15 @@ export class GameRoot extends Component {
     this.musicSrc.play();
   }
 
-  /** 音乐开关（HUD 按钮 / 暂停面板共用） */
+  /** 音乐开关（HUD 按钮 / 暂停面板共用），环境音同步开关 */
   toggleMusic(): void {
     this.musicOn = !this.musicOn;
     if (!this.musicOn) {
       if (this.musicSrc.playing) this.musicSrc.stop();
+      if (this.ambSrc.playing) this.ambSrc.stop();
     } else {
       this.playBgmCurrent();
+      if (this.state === 'playing') this.playAmbient();
     }
     this.saveAudioSettings();
   }
@@ -553,10 +647,12 @@ export class GameRoot extends Component {
   }
 
   private playAmbient(): void {
+    // 环境音跟随音乐开关：关闭音乐时不再播放
+    if (!this.musicOn) return;
     const c = this.clips['ambient'];
-    if (!c || this.ambSrc.clip === c) return;
-    this.ambSrc.clip = c;
-    this.ambSrc.play();
+    if (!c) return;
+    if (this.ambSrc.clip !== c) this.ambSrc.clip = c;
+    if (!this.ambSrc.playing) this.ambSrc.play();
   }
 
   private playSfx(name: string, vol = 1): void {
@@ -868,6 +964,7 @@ export class GameRoot extends Component {
     this.world = new World(worldNode, distance);
     this.world.mapDef = MAPS[this.mapSave.selected];
     this.player = new Player();
+    this.player.speedMul = speedMul(this.upg.speed);
 
     const mobNode = new Node('Mobs');
     mobNode.parent = worldNode;
@@ -1029,6 +1126,9 @@ export class GameRoot extends Component {
       return;
     }
     if (hit === 'attack') {
+      // 记录按住状态：机甲形态下按住 0.45s 转激光
+      this.attackTouchId = id;
+      this.attackHoldT = 0;
       this.tryAttack();
       return;
     }
@@ -1131,6 +1231,24 @@ export class GameRoot extends Component {
       this.castUlt(parseInt(hit.slice(3), 10));
       return;
     }
+    if (hit === 'mechAd') {
+      this.onMechAdClick();
+      return;
+    }
+    if (hit === 'mech') {
+      this.onMechClick();
+      return;
+    }
+    if (hit === 'upgrade') {
+      this.overlay = 'upgrade';
+      this.jumpHeld = false;
+      return;
+    }
+    if (hit === 'daily') {
+      this.overlay = 'daily';
+      this.jumpHeld = false;
+      return;
+    }
     if (hit === 'joy') {
       this.joyTouchId = id;
       this.updateJoystick(v.x, v.y);
@@ -1177,6 +1295,11 @@ export class GameRoot extends Component {
       this.joyX = 0;
       this.joyY = 0;
     }
+    if (id === this.attackTouchId) {
+      this.attackTouchId = -1;
+      this.attackHoldT = 0;
+      this.laserOn = false;
+    }
     if (id === this.lookTouchId) this.lookTouchId = -1;
   }
 
@@ -1206,6 +1329,8 @@ export class GameRoot extends Component {
       else if (hit === 'shareTimeline') this.showShareTimelineHint();
       else if (hit === 'sharePoster') this.doSaveSharePoster();
       else if (hit === 'legend') this.onLegendClick();
+      else if (hit === 'mechAd') this.onMechAdClick();
+      else if (hit === 'mech') this.onMechClick();
       else if (hit === 'mapBtn') this.mapPanelOpen = true;
       else if (hit === 'mapClose') this.mapPanelOpen = false;
       else if (hit.startsWith('mapCard')) this.selectMapCard(Number(hit.slice(7)));
@@ -1349,6 +1474,28 @@ export class GameRoot extends Component {
       this.overlay = 'none';
     } else if (hit === 'closeBag') {
       this.overlay = 'none';
+    } else if (hit === 'openUpgrade') {
+      this.overlay = 'upgrade';
+      this.jumpHeld = false;
+    } else if (hit === 'openRank') {
+      this.overlay = 'rank';
+      this.jumpHeld = false;
+    } else if (hit === 'closeRank') {
+      this.overlay = 'none';
+    } else if (hit === 'rankShare') {
+      this.doShareFriend();
+    } else if (hit === 'tokenRevive') {
+      this.reviveByToken();
+    } else if (hit === 'closeUpgrade') {
+      this.overlay = 'none';
+    } else if (hit === 'closeDaily') {
+      this.overlay = 'none';
+    } else if (hit === 'dailyCheckIn') {
+      this.doDailyCheckIn();
+    } else if (/^dailyTask\d+$/.test(hit)) {
+      this.claimDailyTask(parseInt(hit.slice(9), 10));
+    } else if (/^upg\d+$/.test(hit)) {
+      this.buyUpgrade(parseInt(hit.slice(3), 10));
     } else if (hit.startsWith('skin')) {
       this.applySkin(parseInt(hit.slice(4), 10));
     } else if (hit.startsWith('inv')) {
@@ -1375,6 +1522,10 @@ export class GameRoot extends Component {
       this.useConsumable(parseInt(hit.slice(4), 10));
     } else if (hit === 'legend') {
       this.onLegendClick();
+    } else if (hit === 'mechAd') {
+      this.onMechAdClick();
+    } else if (hit === 'mech') {
+      this.onMechClick();
     } else if (hit.startsWith('ultAd')) {
       // 大招广告：看完 +3 次释放
       if (this.state === 'playing' && this.overlay === 'none') {
@@ -1390,13 +1541,13 @@ export class GameRoot extends Component {
 
   // ---------------- 装备与属性 ----------------
   private get maxHp(): number {
-    return BASE_HP + (this.equip.helmet?.hp || 0);
+    return BASE_HP + (this.equip.helmet?.hp || 0) + hpBonus(this.upg.hp);
   }
 
   private get attackValue(): number {
     const it = this.handItem;
     const base = it ? (it.def.dmg || 2) + it.bonus : 2; // 空手 = 拳头 2
-    return base + (this.equip.tool?.dmg || 0);
+    return Math.round((base + (this.equip.tool?.dmg || 0)) * PLAYER_ATK_MUL * atkMul(this.upg.atk));
   }
 
   private get armorValue(): number {
@@ -1737,8 +1888,9 @@ export class GameRoot extends Component {
     this.rewardT = 0;
     this.chestHint = 0;
     this.updateHandModel();
-    this.hp = BASE_HP;
+    this.hp = this.maxHp;
     this.kills = 0;
+    this.runRecorded = false;
     this.invT = 0;
     // 大招：新一局重新充能（广告解锁的次数保留）
     for (const s of this.ults) {
@@ -1749,6 +1901,21 @@ export class GameRoot extends Component {
     this.ultTimers.length = 0;
     for (const f of this.ultFxList) if (f.node.isValid) f.node.destroy();
     this.ultFxList.length = 0;
+    // 机甲：新一局清空充能与形态（广告次数保留）
+    this.mechCharge = 0;
+    this.mechActive = 0;
+    this.mechCd = 0;
+    this.laserOn = false;
+    this.attackHoldT = 0;
+    this.attackTouchId = -1;
+    this.missileCd = 0;
+    this.mechPrevView = -1;
+    if (this.mechNode) { this.mechNode.destroy(); this.mechNode = null; }
+    for (const mi of this.missiles) if (mi.node.isValid) mi.node.destroy();
+    this.missiles.length = 0;
+    if (this.laserNode) { this.laserNode.destroy(); this.laserNode = null; }
+    if (this.playerNode) this.playerNode.active = true;
+    if (this.viewModel) this.viewModel.active = this.viewMode === 0;
     this.mobs.clear();
     this.projectiles.clear();
     this.drops.clear();
@@ -1833,9 +2000,9 @@ export class GameRoot extends Component {
         : n >= 15 ? (Math.random() < 0.5 ? 'troll' : 'samurai')
           : (Math.random() < 0.5 ? 'zombie' : 'skeleton');
       out.push({ kind: elite, elite: true });
-      pick(GameRoot.POOL_A, 2);
+      pick(GameRoot.POOL_A, 3);
     } else {
-      const count = Math.min(4 + Math.floor(n * 0.7), 12);
+      const count = Math.min(6 + Math.floor(n * 0.9), 18);
       const pool = n <= 10 ? GameRoot.POOL_A
         : n <= 40 ? [...GameRoot.POOL_A, ...GameRoot.POOL_B]
           : [...GameRoot.POOL_A, ...GameRoot.POOL_B, ...GameRoot.POOL_C];
@@ -1873,6 +2040,7 @@ export class GameRoot extends Component {
 
   private retryWave(): void {
     this.mobs.clear();
+    this.runRecorded = false;
     this.hp = this.maxHp;
     this.state = 'playing';
     this.overlay = 'none';
@@ -2100,6 +2268,9 @@ export class GameRoot extends Component {
   }
 
   private grantChestLoot(wave: number, showPanel: boolean): void {
+    // v3.1 每日任务：开箱计数
+    this.daily.chests++;
+    this.dailyDirty = true;
     const loot = rollChestLoot(wave, this.ownedWeaponIds());
     if (!loot) return;
     // v2.0 宝箱保底 1 瓶治疗；第 3 波起可出炸弹，第 4 波起能量，第 6 波起护盾
@@ -2192,9 +2363,75 @@ export class GameRoot extends Component {
     return true;
   }
 
+  /** v3.0 金币成长：花金币永久升级一项属性 */
+  private buyUpgrade(i: number): void {
+    const def = UPGRADE_DEFS[i];
+    if (!def) return;
+    const level = this.upg[def.key];
+    if (level >= def.max) {
+      this.pushToast(`${def.name}已满级`, 'rgba(255,255,255,0.6)');
+      return;
+    }
+    const cost = upgradeCost(def, level);
+    if (this.coins < cost) {
+      this.pushToast(`金币不足 · 还差 ${cost - this.coins}`, '#FFB74D');
+      return;
+    }
+    const prevMax = this.maxHp;
+    this.coins -= cost;
+    this.upg[def.key] = level + 1;
+    saveUpgrades(this.upg);
+    try { sys.localStorage.setItem(GameRoot.COIN_STORAGE_KEY, String(Math.floor(this.coins))); } catch (e) { /* 忽略 */ }
+    this.coinDirty = false;
+    // 生命上限提升：活着时同步补血量，死亡状态不复活
+    if (this.maxHp > prevMax && this.state === 'playing') this.hp += this.maxHp - prevMax;
+    this.player.speedMul = speedMul(this.upg.speed);
+    this.playSfx('sfx_pickup', 0.9);
+    this.pushToast(`${def.name}提升至 Lv.${level + 1} · ${def.desc(level + 1)}`, def.color);
+  }
+
+  /** v3.1 签到：领取当日金币并更新连续天数 */
+  private doDailyCheckIn(): void {
+    if (rolloverDaily(this.daily)) saveDaily(this.daily);
+    const reward = doCheckIn(this.daily);
+    if (reward <= 0) {
+      this.pushToast('今天已经签到过了', 'rgba(255,255,255,0.65)');
+      return;
+    }
+    this.coins += reward;
+    this.coinDirty = true;
+    try { sys.localStorage.setItem(GameRoot.COIN_STORAGE_KEY, String(Math.floor(this.coins))); } catch (e) { /* 忽略 */ }
+    this.playSfx('sfx_pickup', 0.9);
+    this.pushToast(`签到成功 +${reward} 金币 · 连续 ${this.daily.streak} 天`, '#FFD54F');
+  }
+
+  /** v3.1 领取每日任务奖励 */
+  private claimDailyTask(i: number): void {
+    const def = DAILY_TASKS[i];
+    if (!def) return;
+    const reward = claimTask(this.daily, def.key);
+    if (reward <= 0) {
+      if (isTaskClaimed(this.daily, def.key)) this.pushToast('该任务奖励已领取', 'rgba(255,255,255,0.6)');
+      else this.pushToast('任务还未完成', '#FFB74D');
+      return;
+    }
+    this.coins += reward;
+    this.coinDirty = true;
+    try { sys.localStorage.setItem(GameRoot.COIN_STORAGE_KEY, String(Math.floor(this.coins))); } catch (e) { /* 忽略 */ }
+    this.playSfx('sfx_pickup', 0.9);
+    this.pushToast(`任务完成 +${reward} 金币`, '#7BE38A');
+  }
+
   /** 攻击面前最近的生物；返回是否命中 */
   private tryAttack(): boolean {
     if (this.attackCd > 0 || this.state !== 'playing' || this.overlay !== 'none') return false;
+
+    // v2.8 机甲形态：攻击键改为发射导弹
+    if (this.mechActive > 0) {
+      if (this.missileCd > 0) return false;
+      this.fireMechMissile();
+      return true;
+    }
 
     // 持雷状态：本次攻击改为掷炸弹
     if (this.bombArmed) {
@@ -2273,7 +2510,7 @@ export class GameRoot extends Component {
       }
     }
 
-    const crit = Math.random() < 0.15;
+    const crit = Math.random() < Math.min(0.6, 0.15 + critBonus(this.upg.crit));
     const dmg = Math.round(this.attackValue * (crit ? 1.8 : 1));
     const burn = wd?.burn || 0;
     const kx = dir.x * 4.5;
@@ -2340,7 +2577,7 @@ export class GameRoot extends Component {
 
   /** 弹道命中怪物：暴击判定 + 伤害 + 飘字 + 灼烧/连锁 */
   private onProjectileHit(mob: Mob, baseDmg: number, burn = 0, chain = 0): void {
-    const crit = Math.random() < 0.15;
+    const crit = Math.random() < Math.min(0.6, 0.15 + critBonus(this.upg.crit));
     const dmg = Math.round(baseDmg * (crit ? 1.8 : 1));
     this.spawnFxColor(mob.x, mob.y + mob.def.height * mob.scale * 0.5, mob.z, '#ECEFF1');
     this.playSfx('sfx_hit', 0.8);
@@ -2412,6 +2649,8 @@ export class GameRoot extends Component {
     if (mob.def.worldBoss && this.mode === 'treasure') {
       // 世界 BOSS（仅寻宝模式）：大宝箱 3 件奖励直接入包，本局不再刷新
       this.kills++;
+      this.daily.kills++;
+      this.dailyDirty = true;
       this.banner = `👑 讨伐成功 · ${mobName(mob.def.kind)}`;
       this.bannerSub = 'BOSS 大宝箱已开启 · 传说奖励入包';
       this.bannerT = 3.2;
@@ -2431,6 +2670,8 @@ export class GameRoot extends Component {
     }
     if (mob.def.hostile) {
       this.kills++;
+      this.daily.kills++;
+      this.dailyDirty = true;
       // 毒物怪死亡释放毒雾
       if (mob.def.poisonCloud) {
         const pc = mob.def.poisonCloud;
@@ -2467,7 +2708,7 @@ export class GameRoot extends Component {
 
   private hurtPlayer(n: number, kx = 0, kz = 0): void {
     if (this.invT > 0 || this.state !== 'playing') return;
-    let dmg = Math.max(1, Math.round(n * (1 - this.armorValue)));
+    let dmg = Math.max(1, Math.round(n * MOB_DMG_MUL * (1 - this.armorValue)));
     // 护盾先于 HP 扣减
     if (this.shield > 0) {
       const absorbed = Math.min(this.shield, dmg);
@@ -2872,7 +3113,14 @@ export class GameRoot extends Component {
    * 模拟面板由 update() 倒计时，到期 resolve（方便上线前验收）。
    */
   private showAd(scene: AdScene): Promise<AdResult> {
-    if (AdService.isReal(scene)) return AdService.showRewarded(scene);
+    if (AdService.isReal(scene)) {
+      // 真实广告：wx 原生层全屏覆盖，同步冻结游戏逻辑，防止广告期间怪物继续攻击玩家
+      this.overlay = 'ad';
+      this.jumpHeld = false;
+      this.adPurpose = scene;
+      this.adT = 0;
+      return AdService.showRewarded(scene);
+    }
     this.adPurpose = scene;
     this.adT = scene === 'ult' ? AD_MOCK_SECONDS_ULT : AD_MOCK_SECONDS;
     this.overlay = 'ad';
@@ -2925,6 +3173,7 @@ export class GameRoot extends Component {
       title: `像素荒野寻宝｜已推进到第 ${Math.max(1, this.wave)} 波，击杀 ${this.kills}，来挑战巨龙与泰坦`,
     });
     if (!ok) this.pushToast('当前环境不支持转发，请在微信中运行', '#FFB74D');
+    else this.onShareReward();
   }
 
   /** 分享面板：朋友圈需通过右上角菜单触发，这里给出引导 */
@@ -2945,7 +3194,10 @@ export class GameRoot extends Component {
       ],
       footer: '微信搜索「像素荒野寻宝」立即开玩',
     }).then((result) => {
-      if (result === 'saved') this.pushToast('分享海报已保存到相册', '#8FDD6A');
+      if (result === 'saved') {
+        this.pushToast('分享海报已保存到相册', '#8FDD6A');
+        this.onShareReward();
+      }
       else if (result === 'denied') this.pushToast('需要相册权限才能保存海报', '#FFB74D');
       else if (result === 'unsupported') this.pushToast('当前环境不支持生成海报', '#FFB74D');
       else if (result === 'cancelled') this.pushToast('已取消保存', '#9FB3C8');
@@ -2994,6 +3246,44 @@ export class GameRoot extends Component {
     this.overlay = 'none';
     this.jumpHeld = false;
     this.pushToast('复活成功！3 秒无敌', '#7BE38A');
+  }
+
+  /** v3.2 消耗 1 枚复活币原地复活 */
+  private reviveByToken(): void {
+    if (this.state !== 'dead') return;
+    if (!useReviveCoin(this.revive)) {
+      this.pushToast('没有复活币 · 分享战绩可获得', '#FFB74D');
+      return;
+    }
+    this.hp = this.maxHp;
+    this.invT = 3;
+    this.state = 'playing';
+    this.overlay = 'none';
+    this.jumpHeld = false;
+    this.pushToast(`复活成功！剩余 ${this.revive.coins} 枚复活币`, '#FFD54F');
+  }
+
+  /** v3.2 分享奖励：每日最多 3 枚复活币 */
+  private onShareReward(): void {
+    const n = grantShareRevive(this.revive);
+    if (n > 0) this.pushToast(`分享奖励 +${n} 复活币（共 ${this.revive.coins}）`, '#7BE38A');
+    else this.pushToast('今日分享奖励已领满（3/3）', 'rgba(255,255,255,0.65)');
+  }
+
+  /** v3.2 最高战绩同步到微信云存储（好友榜数据源） */
+  private syncRankCloud(): void {
+    const w: any = (globalThis as any).wx;
+    if (!w || typeof w.setUserCloudStorage !== 'function') return;
+    try {
+      w.setUserCloudStorage({
+        KVDataList: [
+          { key: 'bestWave', value: String(this.rank.bestWave) },
+          { key: 'bestKills', value: String(this.rank.bestKills) },
+        ],
+      });
+    } catch (e) {
+      /* 忽略 */
+    }
   }
 
   /** 看广告领随机装备（角色面板广告位） */
@@ -3100,6 +3390,25 @@ export class GameRoot extends Component {
     });
   }
 
+  /** 带初速度与寿命的粒子（尾焰 / 尾迹 / 碎屑），网格按颜色缓存复用 */
+  private spawnFxTrail(
+    x: number, y: number, z: number, color: string,
+    vx: number, vy: number, vz: number, ttl = 0.45,
+  ): void {
+    let mesh = this.fxColorMeshes[color];
+    if (!mesh) {
+      mesh = buildBoxesMesh([{ x: -0.05, y: -0.05, z: -0.05, w: 0.1, h: 0.1, d: 0.1, color }]);
+      this.fxColorMeshes[color] = mesh;
+    }
+    const node = new Node('fxTrail');
+    node.parent = this.world.root;
+    node.setPosition(x, y, z);
+    const mr = node.addComponent(MeshRenderer);
+    mr.mesh = mesh;
+    mr.setSharedMaterial(getVoxMaterial(), 0);
+    this.fx.push({ node, vel: new Vec3(vx, vy, vz), ttl, ttl0: ttl });
+  }
+
   private updateDmgTexts(dt: number): void {
     for (let i = this.dmgTexts.length - 1; i >= 0; i--) {
       const t = this.dmgTexts[i];
@@ -3115,12 +3424,23 @@ export class GameRoot extends Component {
       f.t -= dt;
       if (f.t <= 0) this.coinFlies.splice(i, 1);
     }
-    if (this.coinDirty) {
+    // v3.1 跨日自动重置任务进度
+    if (rolloverDaily(this.daily)) {
+      this.dailyDirty = false;
+      saveDaily(this.daily);
+    }
+    if (this.coinDirty || this.dailyDirty) {
       this.coinSaveT += dt;
       if (this.coinSaveT >= 2) {
         this.coinSaveT = 0;
-        this.coinDirty = false;
-        try { sys.localStorage.setItem(GameRoot.COIN_STORAGE_KEY, String(this.coins)); } catch (e) { /* 忽略 */ }
+        if (this.coinDirty) {
+          this.coinDirty = false;
+          try { sys.localStorage.setItem(GameRoot.COIN_STORAGE_KEY, String(this.coins)); } catch (e) { /* 忽略 */ }
+        }
+        if (this.dailyDirty) {
+          this.dailyDirty = false;
+          saveDaily(this.daily);
+        }
       }
     }
   }
@@ -3194,6 +3514,416 @@ export class GameRoot extends Component {
 
   private addUltFx(node: Node, ttl: number, tick: (n: Node, p: number) => void): void {
     this.ultFxList.push({ node, t: 0, ttl, tick });
+  }
+
+  // ---------------- v2.8 机甲模式 ----------------
+
+  /** 机甲：充能 / 倒计时 / 导弹与激光推进 */
+  private tickMech(d: number): void {
+    if (this.mechCd > 0) this.mechCd = Math.max(0, this.mechCd - d);
+    if (this.mechActive > 0) {
+      this.mechActive -= d;
+      if (this.mechActive <= 0) {
+        this.mechActive = 0;
+        this.exitMech();
+      }
+    } else {
+      const before = this.mechCharge;
+      this.mechCharge = Math.min(100, this.mechCharge + GameRoot.MECH_RATE * d);
+      // 充能刚满：提示音
+      if (before < 100 && this.mechCharge >= 100 && !this.mechReadyPinged) {
+        this.mechReadyPinged = true;
+        this.playSfx('sfx_pickup', 0.55);
+      }
+    }
+
+    if (this.missileCd > 0) this.missileCd = Math.max(0, this.missileCd - d);
+    this.updateMechMissiles(d);
+    if (this.mechActive <= 0) return;
+
+    // 按住攻击超过 0.45s → 激光持续射击
+    if (this.attackTouchId >= 0) this.attackHoldT += d;
+    this.laserOn = this.attackHoldT > 0.45;
+    this.updateMechLaser(d);
+    this.updateMechJet(d);
+    this.syncMechNode();
+  }
+
+  /** 点击机甲按钮：充满或有余量时变身 */
+  private onMechClick(): void {
+    if (this.state !== 'playing' || this.overlay !== 'none') return;
+    if (this.mechActive > 0) {
+      this.pushToast('机甲形态进行中', '#4DD0E1');
+      return;
+    }
+    if (this.mechCd > 0) return;
+    if (this.mechCharge < 100 && this.mechCharges <= 0) {
+      this.pushToast(`机甲能量不足 ${Math.floor(this.mechCharge)}%`, '#FFB74D');
+      return;
+    }
+    if (this.mechCharge >= 100) this.mechCharge = 0;
+    else this.mechCharges--;
+    this.mechReadyPinged = false;
+    this.enterMech();
+  }
+
+  /** 点击右下角广告徽标：看完获得 1 次变身次数 */
+  private onMechAdClick(): void {
+    if (this.state !== 'playing' || this.overlay !== 'none') return;
+    this.openAd('mech', () => {
+      this.mechCharges++;
+      this.pushToast('获得机甲变身 ×1', '#4DD0E1');
+    });
+  }
+
+  private enterMech(): void {
+    this.mechActive = GameRoot.MECH_DURATION;
+    // v3.1 每日任务：机甲变身计数
+    this.daily.mechUses++;
+    this.dailyDirty = true;
+    this.mechCd = 0;
+    this.attackHoldT = 0;
+    this.laserOn = false;
+    this.missileCd = 0;
+    this.invT = Math.max(this.invT, 1);
+    this.buildMechNode();
+    // 变身后默认切到第三人称，便于观察机甲外形与飞行姿态
+    this.mechPrevView = this.viewMode;
+    this.viewMode = 1;
+    if (this.playerNode) this.playerNode.active = false;
+    if (this.viewModel) this.viewModel.active = false;
+    this.playSfx('sfx_mech_on');
+    this.jetWasFlying = false;
+    const p = this.player.pos;
+    // 变身：环形能量火花 + 地面扬尘
+    for (let i = 0; i < 16; i++) {
+      const a = (i / 16) * Math.PI * 2;
+      this.spawnFxTrail(
+        p.x + Math.cos(a) * 1.1, p.y + 0.9, p.z + Math.sin(a) * 1.1,
+        i % 3 === 0 ? '#E0F7FA' : '#4DD0E1',
+        Math.cos(a) * 3.2, 1.8, Math.sin(a) * 3.2, 0.5,
+      );
+    }
+    for (let i = 0; i < 10; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const r = 1.2 + Math.random() * 1.6;
+      this.spawnFxTrail(
+        p.x + Math.cos(a) * r, p.y - 0.6, p.z + Math.sin(a) * r,
+        '#B0BEC5', Math.cos(a) * 1.6, 0.5, Math.sin(a) * 1.6, 0.55,
+      );
+    }
+    this.spawnUltRing(p.x, p.y - 0.9, p.z, 4.2, '#4DD0E1', 0.6);
+    this.spawnUltBeam(p.x, p.y - 0.9, p.z, 8, '#80DEEA', 0.5);
+    this.shakeT = Math.max(this.shakeT, 0.45);
+    this.banner = '机甲降临';
+    this.bannerSub = '导弹 · 激光 · 飞行 30s';
+    this.bannerT = 2.2;
+    this.pushToast('按住跳跃飞行，长按攻击发射激光', '#4DD0E1');
+  }
+
+  private exitMech(): void {
+    this.mechActive = 0;
+    this.mechCd = 1;
+    this.laserOn = false;
+    this.attackHoldT = 0;
+    this.attackTouchId = -1;
+    this.jetWasFlying = false;
+    this.playSfx('sfx_mech_off', 0.9);
+    // 解除：灰色蒸汽四散
+    {
+      const ep = this.player.pos;
+      for (let i = 0; i < 10; i++) {
+        const a = Math.random() * Math.PI * 2;
+        const r = 0.8 + Math.random() * 1.4;
+        this.spawnFxTrail(
+          ep.x + Math.cos(a) * r, ep.y + 0.6 + Math.random() * 1.2, ep.z + Math.sin(a) * r,
+          '#90A4AE', Math.cos(a) * 1.4, 0.8, Math.sin(a) * 1.4, 0.45,
+        );
+      }
+    }
+    if (this.mechNode) { this.mechNode.destroy(); this.mechNode = null; }
+    for (const m of this.missiles) if (m.node.isValid) m.node.destroy();
+    this.missiles.length = 0;
+    if (this.laserNode && this.laserNode.isValid) this.laserNode.active = false;
+    // 恢复变身前的视角
+    if (this.mechPrevView >= 0) {
+      this.viewMode = this.mechPrevView;
+      this.mechPrevView = -1;
+    }
+    if (this.playerNode) {
+      this.playerNode.active = this.viewMode === 1;
+      this.playerNode.setPosition(this.player.pos.x, this.player.pos.y, this.player.pos.z);
+      this.playerNode.setRotationFromEuler(0, -this.player.yaw * 180 / Math.PI, 0);
+    }
+    if (this.viewModel) this.viewModel.active = this.viewMode === 0;
+    this.pushToast('机甲形态结束', '#90A4AE');
+  }
+
+  /** 组装机甲体素模型（面朝 +z，原点在脚底） */
+  private buildMechNode(): void {
+    if (this.mechNode) { this.mechNode.destroy(); this.mechNode = null; }
+    const node = new Node('mech');
+    node.parent = this.world.root;
+    const mr = node.addComponent(MeshRenderer);
+    mr.mesh = this.ultMesh('mechBody', () => [
+      // 双腿
+      { x: -0.36, y: 0, z: -0.18, w: 0.30, h: 0.82, d: 0.34, color: '#455A64' },
+      { x: 0.06, y: 0, z: -0.18, w: 0.30, h: 0.82, d: 0.34, color: '#455A64' },
+      // 髋部
+      { x: -0.38, y: 0.82, z: -0.22, w: 0.76, h: 0.26, d: 0.46, color: '#37474F' },
+      // 躯干
+      { x: -0.42, y: 1.08, z: -0.26, w: 0.84, h: 0.74, d: 0.52, color: '#607D8B' },
+      // 胸口能量核心
+      { x: -0.11, y: 1.42, z: 0.27, w: 0.22, h: 0.22, d: 0.06, color: '#4DD0E1' },
+      // 肩甲
+      { x: -0.74, y: 1.60, z: -0.26, w: 0.28, h: 0.32, d: 0.46, color: '#4DD0E1' },
+      { x: 0.46, y: 1.60, z: -0.26, w: 0.28, h: 0.32, d: 0.46, color: '#4DD0E1' },
+      // 右肩导弹舱
+      { x: 0.44, y: 1.94, z: -0.26, w: 0.34, h: 0.20, d: 0.54, color: '#263238' },
+      { x: 0.50, y: 1.99, z: 0.10, w: 0.10, h: 0.10, d: 0.10, color: '#FF7043' },
+      // 驾驶舱
+      { x: -0.20, y: 1.82, z: -0.20, w: 0.40, h: 0.34, d: 0.40, color: '#78909C' },
+      { x: -0.15, y: 1.90, z: 0.21, w: 0.30, h: 0.14, d: 0.04, color: '#80DEEA' },
+      // 左臂加农炮（激光）
+      { x: -0.98, y: 1.16, z: 0.12, w: 0.22, h: 0.22, d: 0.72, color: '#455A64' },
+      { x: -0.98, y: 1.16, z: 0.84, w: 0.14, h: 0.14, d: 0.20, color: '#4DD0E1' },
+      // 右臂
+      { x: 0.72, y: 1.08, z: -0.14, w: 0.22, h: 0.62, d: 0.26, color: '#546E7A' },
+      // 背推进器
+      { x: -0.32, y: 0.94, z: -0.50, w: 0.22, h: 0.36, d: 0.20, color: '#263238' },
+      { x: 0.10, y: 0.94, z: -0.50, w: 0.22, h: 0.36, d: 0.20, color: '#263238' },
+    ]);
+    mr.setSharedMaterial(getVoxMaterial(), 0);
+    this.mechNode = node;
+    this.syncMechNode();
+  }
+
+  /** 机甲模型跟随玩家（位置 + 朝向） */
+  private syncMechNode(): void {
+    const n = this.mechNode;
+    if (!n || !n.isValid) return;
+    const p = this.player.pos;
+    n.setPosition(p.x, p.y - 0.9, p.z);
+    n.setRotationFromEuler(0, -this.player.yaw * 180 / Math.PI, 0);
+    n.setScale(1.575, 1.575, 1.575);
+  }
+
+  /** 机甲飞行：绕过常规重力，按住跳跃上升、松开缓降 */
+  private updateMechFlight(d: number, mx: number, mz: number): void {
+    const p = this.player.pos;
+    const yaw = this.player.yaw;
+    const fx = -Math.sin(yaw);
+    const fz = -Math.cos(yaw);
+    const rx = Math.cos(yaw);
+    const rz = -Math.sin(yaw);
+    const sp = GameRoot.MECH_FLY_SPEED;
+    p.x += (rx * mx + fx * mz) * sp * d;
+    p.z += (rz * mx + fz * mz) * sp * d;
+    const up = this.jumpHeld || this.keys.has(KEY.SPACE);
+    p.y += (up ? 6.5 : -2.4) * d;
+    const gy = this.world.findGroundY(p.x, p.z);
+    if (gy > 0) {
+      if (p.y < gy + 1.0) p.y = gy + 1.0;
+      if (p.y > gy + 60) p.y = gy + 60;
+    }
+    this.player.vel.set(0, 0, 0);
+    this.player.onGround = false;
+  }
+
+  /** 推进器尾焰：飞行时持续喷出青色方块粒子 */
+  private updateMechJet(d: number): void {
+    this.jetAcc += d;
+    const flying = this.jumpHeld || this.keys.has(KEY.SPACE);
+    // 起飞瞬间：气浪音效
+    if (flying && !this.jetWasFlying) this.playSfx('sfx_swing', 0.5);
+    this.jetWasFlying = flying;
+    if (this.jetAcc < (flying ? 0.03 : 0.07)) return;
+    this.jetAcc = 0;
+    const p = this.player.pos;
+    const yaw = this.player.yaw;
+    const fx = -Math.sin(yaw);
+    const fz = -Math.cos(yaw);
+    const rx = Math.cos(yaw);
+    const rz = -Math.sin(yaw);
+    for (const side of [-1, 1]) {
+      const x = p.x - fx * 0.55 + rx * side * 0.22;
+      const z = p.z - fz * 0.55 + rz * side * 0.22;
+      // 青色尾焰（向下喷）
+      this.spawnFxTrail(
+        x, p.y + 0.55, z, side > 0 ? '#80DEEA' : '#4DD0E1',
+        (Math.random() - 0.5) * 0.8, flying ? -3.2 : -2.0, (Math.random() - 0.5) * 0.8,
+        flying ? 0.36 : 0.28,
+      );
+      // 飞行时加一缕灰烟
+      if (flying) {
+        this.spawnFxTrail(
+          x, p.y + 0.4, z, '#B0BEC5',
+          (Math.random() - 0.5) * 1.0, -1.4, (Math.random() - 0.5) * 1.0, 0.42,
+        );
+      }
+    }
+  }
+
+  /** 发射追踪导弹（右肩导弹舱） */
+  private fireMechMissile(): void {
+    if (this.mechActive <= 0) return;
+    this.missileCd = 0.55;
+    const yaw = this.player.yaw;
+    const pitch = this.player.pitch;
+    const cp = Math.cos(pitch);
+    const dx = -Math.sin(yaw) * cp;
+    const dy = Math.sin(pitch);
+    const dz = -Math.cos(yaw) * cp;
+    const p = this.player.pos;
+    const x = p.x + dx * 1.2 + Math.cos(yaw) * 0.25;
+    const y = p.y + 1.35;
+    const z = p.z + dz * 1.2 - Math.sin(yaw) * 0.25;
+    const node = this.newUltNode('mechMissile', () => [
+      { x: -0.09, y: -0.09, z: -0.42, w: 0.18, h: 0.18, d: 0.84, color: '#ECEFF1' },
+      { x: -0.12, y: -0.12, z: -0.50, w: 0.24, h: 0.24, d: 0.16, color: '#FF7043' },
+    ]);
+    node.setPosition(x, y, z);
+    this.missiles.push({ node, x, y, z, vx: dx * 26, vy: dy * 26, vz: dz * 26, ttl: 2.6 });
+    this.playSfx('sfx_missile', 0.8);
+    this.missileTrailT = 0;
+    // 发射闪光
+    for (let i = 0; i < 3; i++) {
+      this.spawnFxTrail(x, y, z, i === 0 ? '#FFFFFF' : '#FFB74D',
+        dx * 2 + (Math.random() - 0.5) * 2, (Math.random() - 0.2) * 2, dz * 2 + (Math.random() - 0.5) * 2, 0.25);
+    }
+  }
+
+  private updateMechMissiles(d: number): void {
+    // 尾迹节流：约 25 颗/秒
+    this.missileTrailT += d;
+    const emitTrail = this.missileTrailT >= 0.04;
+    if (emitTrail) this.missileTrailT = 0;
+    for (let i = this.missiles.length - 1; i >= 0; i--) {
+      const mi = this.missiles[i];
+      mi.ttl -= d;
+      const t = this.nearestMechTarget(mi.x, mi.y, mi.z, 34, 16);
+      if (t) {
+        const tx = t.x - mi.x;
+        const ty = t.y + 0.8 - mi.y;
+        const tz = t.z - mi.z;
+        const len = Math.sqrt(tx * tx + ty * ty + tz * tz) || 1;
+        const k = Math.min(1, d * 3.4);
+        mi.vx += (tx / len * 26 - mi.vx) * k;
+        mi.vy += (ty / len * 26 - mi.vy) * k;
+        mi.vz += (tz / len * 26 - mi.vz) * k;
+      }
+      mi.x += mi.vx * d;
+      mi.y += mi.vy * d;
+      mi.z += mi.vz * d;
+      mi.node.setPosition(mi.x, mi.y, mi.z);
+      if (emitTrail) {
+        this.spawnFxTrail(
+          mi.x, mi.y, mi.z,
+          Math.random() < 0.45 ? '#FFB74D' : '#CFD8DC',
+          -mi.vx * 0.03, 0.2 - mi.vy * 0.02, -mi.vz * 0.03, 0.3,
+        );
+      }
+      const near = t
+        && Math.abs(t.x - mi.x) < 1.2
+        && Math.abs(t.z - mi.z) < 1.2
+        && Math.abs(t.y + 0.8 - mi.y) < 1.8;
+      const gy = this.world.findGroundY(mi.x, mi.z);
+      const ground = gy > 0 && mi.y <= gy + 0.2;
+      if (near || ground || mi.ttl <= 0) {
+        this.explodeMechMissile(mi.x, mi.y, mi.z);
+        if (mi.node.isValid) mi.node.destroy();
+        this.missiles.splice(i, 1);
+      }
+    }
+  }
+
+  private explodeMechMissile(x: number, y: number, z: number): void {
+    const dmg = Math.round(130 + this.wave * 6);
+    this.ultDamage(x, z, 3.4, dmg, 0.35, 0);
+    this.playSfx('sfx_boom', 0.95);
+    this.spawnUltRing(x, y - 0.15, z, 3.6, '#FF7043', 0.42);
+    this.spawnUltRing(x, y, z, 2.2, '#FFF3E0', 0.3);
+    for (let i = 0; i < 10; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const r = 0.6 + Math.random() * 1.4;
+      this.spawnFxColor(x + Math.cos(a) * r, y + Math.random() * 0.9, z + Math.sin(a) * r, i % 2 ? '#FFB74D' : '#FFF59D');
+    }
+    // 高速飞溅的碎屑
+    for (let i = 0; i < 8; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const v = 4 + Math.random() * 6;
+      this.spawnFxTrail(
+        x, y, z, i % 3 === 0 ? '#FF7043' : '#90A4AE',
+        Math.cos(a) * v, 3 + Math.random() * 5, Math.sin(a) * v, 0.5,
+      );
+    }
+    this.shakeT = Math.max(this.shakeT, 0.24);
+  }
+
+  /** 激光：自动锁定 22m 内最近敌人，持续灼烧 */
+  private updateMechLaser(d: number): void {
+    if (!this.laserOn) {
+      if (this.laserNode && this.laserNode.isValid) this.laserNode.active = false;
+      this.laserTick = 0;
+      this.laserSfxT = 0;
+      this.laserMuzzleT = 0;
+      return;
+    }
+    const p = this.player.pos;
+    const sy = p.y + 1.25;
+    const t = this.nearestMechTarget(p.x, sy, p.z, 22, 9);
+    if (!this.laserNode) {
+      this.laserNode = this.newUltNode('mechLaser', () => [
+        { x: -0.12, y: -0.02, z: -0.5, w: 0.24, h: 0.04, d: 1, color: '#4DD0E1' },
+        { x: -0.04, y: 0.03, z: -0.5, w: 0.08, h: 0.02, d: 1, color: '#E0F7FA' },
+      ]);
+    }
+    const n = this.laserNode;
+    if (!t) { n.active = false; return; }
+    n.active = true;
+    const ty = t.y + 0.8;
+    n.setPosition(p.x, sy, p.z);
+    n.lookAt(new Vec3(t.x, ty, t.z), Vec3.UP);
+    const dist = Math.sqrt((t.x - p.x) ** 2 + (ty - sy) ** 2 + (t.z - p.z) ** 2);
+    n.setScale(1, 1, Math.max(0.5, dist));
+    // 激光音效（约 0.18s 一次）+ 炮口辉光
+    this.laserSfxT += d;
+    if (this.laserSfxT >= 0.18) {
+      this.laserSfxT = 0;
+      this.playSfx('sfx_laser', 0.3);
+    }
+    this.laserMuzzleT += d;
+    if (this.laserMuzzleT >= 0.06) {
+      this.laserMuzzleT = 0;
+      this.spawnFxTrail(p.x, sy, p.z, '#80DEEA', 0, 0.5, 0, 0.2);
+    }
+    this.laserTick += d;
+    if (this.laserTick >= 0.1) {
+      this.laserTick = 0;
+      const dmg = Math.round(24 + this.wave * 0.8);
+      const died = t.takeDamage(dmg, 0, 0, 0);
+      this.pushDmgText(t, dmg, false);
+      if (died) this.onMobKilled(t);
+      // 命中火花
+      this.spawnFxColor(t.x, ty, t.z, '#B2EBF2');
+      const sa = Math.random() * Math.PI * 2;
+      this.spawnFxTrail(t.x, ty, t.z, '#E0F7FA', Math.cos(sa) * 2.4, 1.6, Math.sin(sa) * 2.4, 0.3);
+    }
+  }
+
+  /** 最近的敌对生物（水平距离 + 高度差限制） */
+  private nearestMechTarget(x: number, y: number, z: number, range: number, maxDy = 12): Mob | null {
+    let best: Mob | null = null;
+    let bestD = range * range;
+    for (const m of this.mobs.mobs) {
+      if (!m.alive || !m.def.hostile) continue;
+      if (Math.abs(m.y + 0.8 - y) > maxDy) continue;
+      const dx = m.x - x;
+      const dz = m.z - z;
+      const d2 = dx * dx + dz * dz;
+      if (d2 < bestD) { bestD = d2; best = m; }
+    }
+    return best;
   }
 
   /** 按 key 缓存的大招特效网格 */
@@ -3719,6 +4449,15 @@ export class GameRoot extends Component {
       }
     }
 
+    // v3.2 一局结束（死亡 / 超时失败）写入战绩榜，只写一次
+    if ((this.state === 'dead' || this.state === 'fail') && !this.runRecorded) {
+      this.runRecorded = true;
+      const wave = Math.max(1, this.wave);
+      const isNewBest = recordRun(this.rank, wave, this.kills, todayStr());
+      this.syncRankCloud();
+      if (isNewBest) this.pushToast(`新纪录 · 第 ${wave} 波！`, '#FFD54F');
+    }
+
     this.drawHud();
   }
 
@@ -3766,6 +4505,7 @@ export class GameRoot extends Component {
     this.updateDmgTexts(d);
     this.updateCoinFx(d);
     this.tickUlts(d);
+    this.tickMech(d);
     this.updateBombs(d);
     this.projectiles.update(
       d, this.mobs.mobs,
@@ -3812,7 +4552,7 @@ export class GameRoot extends Component {
       this.spawnT -= d;
       if (this.spawnT <= 0 && this.mobs.countHostile() < MAX_ALIVE_MOBS) {
         this.spawnMobFromQueue();
-        this.spawnT = 0.35;
+        this.spawnT = 0.22;
       }
     } else if (this.mode === 'arena' && this.waveActive) {
       if (!this.waveNoTimer) this.timeLeft -= d;
@@ -3988,6 +4728,12 @@ export class GameRoot extends Component {
     if (len > 1) {
       mx /= len;
       mz /= len;
+    }
+
+    // v2.8 机甲形态：自由飞行，不走常规重力与碰撞
+    if (this.mechActive > 0) {
+      this.updateMechFlight(d, mx, mz);
+      return;
     }
 
     this.player.update(d, this.world, mx, mz, this.jumpHeld || this.keys.has(KEY.SPACE), this.sprintHeld);
@@ -4263,12 +5009,48 @@ export class GameRoot extends Component {
       hurt: Math.max(0, this.hurtT),
       swing: this.swingT > 0 ? this.swingT / 0.22 : 0,
       adT: Math.max(0, this.adT),
+      adReal: this.overlay === 'ad' && !this.mockAdResolve,
       adTotal: this.adPurpose === 'ult' ? AD_MOCK_SECONDS_ULT : AD_MOCK_SECONDS,
       ults: this.ults.map((s) => ({
         id: s.id, name: s.name, icon: s.icon, color: s.color,
         charge: s.charge, charges: s.charges, cd: s.cd,
       })),
       ultFx: this.ultShow ? { ...this.ultShow } : null,
+      mech: { charge: this.mechCharge, charges: this.mechCharges, active: this.mechActive, cd: this.mechCd },
+      upgrades: UPGRADE_DEFS.map((def) => {
+        const level = this.upg[def.key];
+        const maxed = level >= def.max;
+        const cost = upgradeCost(def, level);
+        return {
+          key: def.key, name: def.name, icon: def.icon, color: def.color,
+          desc: def.desc(level), level, max: def.max, cost,
+          canBuy: !maxed && this.coins >= cost,
+        };
+      }),
+      daily: {
+        checkedIn: checkedInToday(this.daily),
+        day: checkInDay(this.daily),
+        checkReward: todayCheckInReward(this.daily),
+        streak: this.daily.streak,
+        claimable: !checkedInToday(this.daily) || DAILY_TASKS.some((def) => {
+          return !isTaskClaimed(this.daily, def.key) && taskProgress(this.daily, def.key) >= def.need;
+        }),
+        tasks: DAILY_TASKS.map((def) => {
+          const cur = taskProgress(this.daily, def.key);
+          const claimed = isTaskClaimed(this.daily, def.key);
+          return {
+            key: def.key, name: def.name, desc: def.desc,
+            cur, need: def.need, reward: def.reward,
+            done: cur >= def.need, claimed,
+          };
+        }),
+      },
+      rank: {
+        bestWave: this.rank.bestWave,
+        bestKills: this.rank.bestKills,
+        runs: this.rank.runs.slice(0, 5).map((r) => ({ wave: r.wave, kills: r.kills, date: r.date })),
+      },
+      reviveCoins: this.revive.coins,
       char: this.overlay === 'character' ? this.charPanelData() : null,
       bag: this.overlay === 'bag'
         ? { items: this.inventory, collected: this.collectedWeapons, weaponId: this.equip.weapon?.id ?? null }
