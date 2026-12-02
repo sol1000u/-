@@ -38,7 +38,24 @@
   },
   "experimentalEraseModules": false,
   "startSceneAssetBundle": false,
-  "bundleConfigs": [],
+  "bundleConfigs": [
+    {
+      "name": "resources",
+      "root": "db://assets/resources",
+      "priority": 8,
+      "compressionType": "merge_dep",
+      "isRemote": false,
+      "output": true
+    },
+    {
+      "name": "subpkg_models",
+      "root": "db://assets/subpkg_models",
+      "priority": 1,
+      "compressionType": "merge_dep",
+      "isRemote": false,
+      "output": true
+    }
+  ],
   "inlineEnum": true,
   "useBuiltinServer": false,
   "md5CacheOptions": {

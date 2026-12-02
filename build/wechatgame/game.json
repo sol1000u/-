@@ -10,6 +10,10 @@
         {
             "name": "subpkg_audio",
             "root": "subpackages/subpkg_audio/"
+        },
+        {
+            "name": "subpkg_models",
+            "root": "subpackages/subpkg_models/"
         }
     ]
 }

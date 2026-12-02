@@ -57,6 +57,14 @@
       "compressionType": "subpackage",
       "isRemote": false,
       "output": true
+    },
+    {
+      "name": "subpkg_models",
+      "root": "db://assets/subpkg_models",
+      "priority": 1,
+      "compressionType": "subpackage",
+      "isRemote": false,
+      "output": true
     }
   ],
   "inlineEnum": true,

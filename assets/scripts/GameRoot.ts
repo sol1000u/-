@@ -10,7 +10,7 @@
 import {
   _decorator, AudioClip, AudioSource, Camera, Color, Component, EventKeyboard, EventMouse, EventTouch,
   FogInfo, ImageAsset, Input, Layers, Material, Mesh, MeshRenderer, Node, Prefab, ResolutionPolicy,
-  Texture2D, UITransform, Vec3, instantiate,
+  Texture2D, SpriteFrame, UITransform, Vec3, instantiate,
   assetManager, director, input, primitives, profiler, resources, sys, utils, view,
 } from 'cc';
 import { createSolidTexture } from './voxel/Atlas';
@@ -944,18 +944,25 @@ export class GameRoot extends Component {
     }
   }
 
-  /** 异步载入 KayKit 武器预制体；失败时保留方块模型 */
+  /** 异步载入 KayKit 武器预制体（从分包 subpkg_models 加载）；失败时保留方块模型 */
   private loadWeaponPrefab(model: string): void {
     if (this.weaponPrefabs.has(model) || this.weaponLoading.has(model)) return;
     this.weaponLoading.add(model);
-    resources.load(`models/kaykit/${model}/${model}`, Prefab, (err, prefab) => {
-      this.weaponLoading.delete(model);
-      if (err || !prefab) {
-        console.warn('[weapon] 模型加载失败', model, err);
+    assetManager.loadBundle('subpkg_models', (err, bundle) => {
+      if (err || !bundle) {
+        this.weaponLoading.delete(model);
+        console.warn('[weapon] 分包 subpkg_models 加载失败', err);
         return;
       }
-      this.weaponPrefabs.set(model, prefab);
-      this.applyWeaponModel();
+      bundle.load(`kaykit/${model}/${model}`, Prefab, (lerr, prefab) => {
+        this.weaponLoading.delete(model);
+        if (lerr || !prefab) {
+          console.warn('[weapon] 模型加载失败', model, lerr);
+          return;
+        }
+        this.weaponPrefabs.set(model, prefab);
+        this.applyWeaponModel();
+      });
     });
   }
 
@@ -1119,7 +1126,30 @@ export class GameRoot extends Component {
     this.hudNode.addComponent(UITransform).setAnchorPoint(0.5, 0.5);
     this.hudNode.setPosition(0, 0, 0);
     this.hud = new Hud(this.hudNode);
+    this.loadHudIcons();
     this.relayout();
+  }
+
+  /** 异步载入 HUD 图标（freegameui CC0 PNG），完成后注入 Hud；不阻塞主流程 */
+  private loadHudIcons(): void {
+    if (!this.hud) return;
+    const names = [
+      'coin', 'sword', 'trophy', 'quest', 'calendar', 'chest', 'robot', 'skull', 'gift', 'heart',
+      'helmet', 'armor', 'ring', 'tool', 'fire', 'ice', 'lightning', 'music', 'bag', 'pause',
+      'map', 'close', 'potion', 'key', 'bell', 'scroll', 'eye',
+    ];
+    const frames: Record<string, SpriteFrame> = {};
+    let left = names.length;
+    for (const n of names) {
+      resources.load(`ui/icons/${n}`, ImageAsset, (err, img) => {
+        if (!err && img) {
+          frames[n] = SpriteFrame.createWithImage(img);
+        } else {
+          console.warn('[icon] HUD 图标加载失败', n, err);
+        }
+        if (--left === 0 && this.hud) this.hud.setIconFrames(frames);
+      });
+    }
   }
 
   private relayout(): void {

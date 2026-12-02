@@ -5,8 +5,9 @@
  *
  * v2.3：只依赖 Painter；装备/皮肤/品质/方块配色常量就地定义，行为与 v2.3 一致。
  */
-import { Node } from 'cc';
-import { Painter, shadeHex } from '../render/Painter';
+import { Layers, Node, Sprite, SpriteFrame, UITransform } from 'cc';
+import { cstr, Painter, shadeHex } from '../render/Painter';
+import { weaponKind } from '../game/Items';
 
 export type HudState = 'loading' | 'menu' | 'playing' | 'paused' | 'dead' | 'fail';
 export type HudOverlay = 'none' | 'character' | 'bag' | 'ad' | 'reward' | 'upgrade' | 'daily' | 'rank';
@@ -291,6 +292,11 @@ function mainStat(item: EquipDef): string {
 
 export class Hud {
   private readonly p: Painter;
+  /** 图标 Sprite 图层（承载 PNG 图标，与矢量 HUD 叠加） */
+  private iconRoot!: Node;
+  private iconFrames: Record<string, SpriteFrame> = {};
+  private iconNodes: Node[] = [];
+  private iconSprites: Sprite[] = [];
   private state: HudState = 'loading';
   private overlay: HudOverlay = 'none';
 
@@ -408,6 +414,17 @@ export class Hud {
 
   constructor(host: Node) {
     this.p = new Painter(host);
+    // 图标图层：位于 Graphics(host 自身) 之上、文字 Label 之下
+    this.iconRoot = new Node('HudIcons');
+    this.iconRoot.layer = Layers.Enum.UI_2D;
+    this.iconRoot.addComponent(UITransform).setAnchorPoint(0.5, 0.5);
+    this.iconRoot.parent = host;
+    this.iconRoot.setSiblingIndex(0);
+  }
+
+  /** 注入图标贴图（由外部异步加载后调用；缺图时对应图标自动跳过） */
+  setIconFrames(frames: Record<string, SpriteFrame>): void {
+    this.iconFrames = frames;
   }
 
   setSize(w: number, h: number): void {
@@ -753,6 +770,44 @@ export class Hud {
       if (d.overlay === 'rank') this.drawRank(d);
     }
     this.p.end();
+    this.syncIcons();
+  }
+
+  /** 把本帧记录的图标请求同步到 Sprite 池（复用节点，多余的隐藏） */
+  private syncIcons(): void {
+    const list = this.p.icons;
+    const n = this.p.iconCount;
+    let used = 0;
+    for (let i = 0; i < n; i++) {
+      const r = list[i];
+      const sf = this.iconFrames[r.name];
+      if (!sf) continue; // 缺图直接跳过，不影响其余 HUD
+      let node = this.iconNodes[used];
+      let sp = this.iconSprites[used];
+      if (!node) {
+        node = new Node('HudIcon' + used);
+        node.layer = Layers.Enum.UI_2D;
+        const ut = node.addComponent(UITransform);
+        ut.setAnchorPoint(0.5, 0.5);
+        sp = node.addComponent(Sprite);
+        sp.sizeMode = Sprite.SizeMode.CUSTOM;
+        sp.trim = false;
+        node.parent = this.iconRoot;
+        this.iconNodes[used] = node;
+        this.iconSprites[used] = sp;
+      }
+      if (!node.active) node.active = true;
+      if (sp!.spriteFrame !== sf) sp!.spriteFrame = sf;
+      const ut = node.getComponent(UITransform)!;
+      ut.setContentSize(Math.max(1, r.w), Math.max(1, r.h));
+      node.setPosition(r.x, r.y, 0);
+      sp!.color = cstr(r.color, r.alpha);
+      used++;
+    }
+    for (let i = used; i < this.iconNodes.length; i++) {
+      const node = this.iconNodes[i];
+      if (node && node.active) node.active = false;
+    }
   }
 
   // ---------------- 通用部件 ----------------
@@ -762,6 +817,10 @@ export class Hud {
   }
 
   private heart(cx: number, cy: number, s: number, color: string, alpha = 1): void {
+    if (this.iconFrames['heart']) {
+      this.p.iconAt('heart', cx, cy, s * 1.3, color, alpha);
+      return;
+    }
     this.p.circle(cx - s * 0.3, cy - s * 0.1, s * 0.34, color, alpha);
     this.p.circle(cx + s * 0.3, cy - s * 0.1, s * 0.34, color, alpha);
     this.p.poly([
@@ -774,28 +833,74 @@ export class Hud {
     this.p.translate(cx, cy);
     this.p.rotate(-Math.PI / 4);
     this.p.setAlpha(alpha);
-    this.p.poly([[-s * 0.09, -s * 0.5], [s * 0.09, -s * 0.5], [0, -s * 0.72]], color);
-    this.p.rect(-s * 0.09, -s * 0.5, s * 0.18, s * 0.7, color);
-    this.p.rect(-s * 0.24, s * 0.18, s * 0.48, s * 0.1, '#8D6E63');
-    this.p.rect(-s * 0.05, s * 0.28, s * 0.1, s * 0.26, '#5D4037');
+    this.drawSwordShape(0, 0, s, color);
     this.p.restore();
+  }
+
+  /**
+   * 彩色宝剑：品质色剑身（左亮右暗）+ 金色护手/柄首 + 红宝石 + 缠绳剑柄 + 深色描边。
+   * 纯矢量绘制，小尺寸下依然有质感，不依赖白色单色图标。
+   */
+  private drawSwordShape(cx: number, cy: number, s: number, color: string): void {
+    const p = this.p;
+    const hi = shadeHex(color, 1.12);
+    const sh = shadeHex(color, 0.60);
+    const bladeTop = cy - s * 0.52;
+    const bladeBot = cy + s * 0.02;
+    const bw = s * 0.095;
+    // 深色描边底，保证在浅色格子里也清晰
+    p.quadFill([
+      [cx - bw - s * 0.028, bladeBot + s * 0.02],
+      [cx + bw + s * 0.028, bladeBot + s * 0.02],
+      [cx, bladeTop - s * 0.035],
+    ], 'rgba(0, 0, 0, 0.45)');
+    // 剑身：左半高光 / 右半阴影，形成金属立体感
+    p.quadFill([[cx - bw, bladeBot], [cx, bladeBot], [cx, bladeTop]], hi);
+    p.quadFill([[cx, bladeBot], [cx + bw, bladeBot], [cx, bladeTop]], sh);
+    // 剑脊中线高光
+    p.rect(cx - s * 0.010, bladeTop + s * 0.05, s * 0.020, (bladeBot - bladeTop) - s * 0.06, shadeHex(color, 1.45));
+    // 金色护手 + 高光 + 暗金描边（收窄，避免变成横杠）
+    const gw = s * 0.20;
+    const gh = s * 0.075;
+    const gy = cy + s * 0.02;
+    p.fillRR(cx - gw, gy, gw * 2, gh, gh * 0.45, '#FFC107');
+    p.fillRR(cx - gw, gy, gw * 2, gh * 0.42, gh * 0.4, '#FFE082');
+    p.strokeRR(cx - gw, gy, gw * 2, gh, gh * 0.45, '#E65100', Math.max(1, s * 0.02));
+    // 护手两端红宝石
+    p.circle(cx - gw + s * 0.032, gy + gh * 0.5, s * 0.05, '#E53935');
+    p.circle(cx + gw - s * 0.032, gy + gh * 0.5, s * 0.05, '#E53935');
+    p.circle(cx - gw + s * 0.016, gy + gh * 0.34, s * 0.018, 'rgba(255, 255, 255, 0.85)');
+    // 剑柄（深棕）+ 缠绳纹
+    const hx = cx - s * 0.042;
+    const hy = gy + gh;
+    p.rect(hx, hy, s * 0.084, s * 0.22, '#6D4C41');
+    p.rect(hx, hy + s * 0.045, s * 0.084, s * 0.02, '#3E2723');
+    p.rect(hx, hy + s * 0.105, s * 0.084, s * 0.02, '#3E2723');
+    p.rect(hx, hy + s * 0.165, s * 0.084, s * 0.02, '#3E2723');
+    // 柄首金球
+    p.circle(cx, hy + s * 0.265, s * 0.058, '#FFC107');
+    p.circle(cx - s * 0.016, hy + s * 0.247, s * 0.021, '#FFE082');
   }
 
   private slotIcon(slot: SlotId, cx: number, cy: number, s: number, color: string): void {
     if (slot === 'weapon') {
       this.swordIcon(cx, cy, s, color);
     } else if (slot === 'helmet') {
+      if (this.iconFrames['helmet']) { this.p.iconAt('helmet', cx, cy, s * 1.1, color); return; }
       this.p.circle(cx, cy + s * 0.08, s * 0.4, color);
       this.p.rect(cx - s * 0.5, cy + s * 0.08, s, s * 0.16, shadeHex(color, 0.75));
     } else if (slot === 'armor') {
+      if (this.iconFrames['armor']) { this.p.iconAt('armor', cx, cy, s * 1.1, color); return; }
       this.p.poly([
         [cx, cy - s * 0.5], [cx + s * 0.42, cy - s * 0.26], [cx + s * 0.32, cy + s * 0.24],
         [cx, cy + s * 0.52], [cx - s * 0.32, cy + s * 0.24], [cx - s * 0.42, cy - s * 0.26],
       ], color);
     } else if (slot === 'ring') {
+      if (this.iconFrames['ring']) { this.p.iconAt('ring', cx, cy, s * 1.1, color); return; }
       this.p.circleStroke(cx, cy, s * 0.32, color, s * 0.14);
       this.p.circle(cx, cy - s * 0.32, s * 0.12, '#FFFFFF');
     } else {
+      if (this.iconFrames['tool']) { this.p.iconAt('tool', cx, cy, s * 1.1, color); return; }
       this.p.save();
       this.p.translate(cx, cy);
       this.p.rotate(-Math.PI / 5);
@@ -1204,6 +1309,10 @@ export class Hud {
     p.ellStroke(x, y, r * 1.32, r * 1.32, 0, '#FFFFFF', lw(0.05), bright ? 0.5 : 0.2, rot + Math.PI, rot + Math.PI + 1.2, false);
 
     if (id === 'meteor') {
+      if (this.iconFrames['fire']) {
+        p.iconAt('fire', x, y, r * 1.6, '#FF6D3A');
+        return;
+      }
       // 火焰尾迹（朝左下，随时间抖动）
       const fl = 0.85 + 0.15 * Math.sin(t * 9);
       p.poly([
@@ -1234,6 +1343,10 @@ export class Hud {
         p.circle(x + Math.cos(a2) * rd, y + Math.sin(a2) * rd * 0.8, lw(0.12), i % 2 ? '#FFE082' : '#FF7043');
       }
     } else if (id === 'thunder') {
+      if (this.iconFrames['lightning']) {
+        p.iconAt('lightning', x, y, r * 1.6, '#FFD54F');
+        return;
+      }
       // 三层闪电（外橙光 → 黄色 → 白色芯）+ 两侧电弧
       const flick = 0.72 + 0.28 * Math.abs(Math.sin(t * 12));
       const shape = [
@@ -1251,6 +1364,10 @@ export class Hud {
         [x + r * 1.15, y - r * 0.15], [x + r * 0.9, y + r * 0.18], [x + r * 1.08, y + r * 0.5],
       ], color, lw(0.09), false);
     } else {
+      if (this.iconFrames['ice']) {
+        p.iconAt('ice', x, y, r * 1.6, '#4FC3F7');
+        return;
+      }
       // 冰晶雪花：六臂 + 枝杈 + 尖端亮点 + 中心六边形晶体
       const spin = t * 0.45;
       for (let i = 0; i < 6; i++) {
@@ -1511,9 +1628,12 @@ export class Hud {
     this.p.fillRR(b.x, b.y + 2 * u, b.w, b.h, 8 * u, 'rgba(0, 0, 0, 0.3)');
     this.p.fillRR(b.x, b.y, b.w, b.h, 8 * u, 'rgba(27, 60, 32, 0.85)');
     this.p.strokeRR(b.x, b.y, b.w, b.h, 8 * u, 'rgba(123, 227, 138, 0.5)', 1);
-    this.p.text(`🗺 ${d.mapName}`, b.x + b.w / 2, b.y + b.h / 2, {
+    this.p.text(`${d.mapName}`, b.x + b.w / 2 + 8 * u, b.y + b.h / 2, {
       size: 11 * u, color: '#C8E6C9', align: 'center', stroke: 'rgba(0,0,0,0.35)', strokeWidth: 3,
     });
+    if (this.iconFrames['map']) {
+      this.p.iconAt('map', b.x + 14 * u, b.y + b.h / 2, b.h * 0.6, '#7BE38A');
+    }
   }
 
   // 横屏：血条加宽（屏宽富裕）、高度拉平，顶部横条紧凑
@@ -1591,6 +1711,10 @@ export class Hud {
 
   private consumableIcon(id: string, cx: number, cy: number, r: number, color: string): void {
     if (id === 'p_heal') {
+      if (this.iconFrames['potion']) {
+        this.p.iconAt('potion', cx, cy, r * 1.6, color);
+        return;
+      }
       this.p.fillRR(cx - r * 0.5, cy - r * 0.62, r, r * 1.34, r * 0.28, color);
       this.p.rect(cx - r * 0.11, cy - r * 0.3, r * 0.22, r * 0.72, '#FFFFFF');
       this.p.rect(cx - r * 0.33, cy - r * 0.06, r * 0.66, r * 0.24, '#FFFFFF');
@@ -1697,7 +1821,8 @@ export class Hud {
       const s = this.slots[i];
       const selected = i === d.selected;
       const item = i === 0 ? null : d.backpack[i - 1] || null;
-      this.p.fillRR(s.x, s.y, s.w, s.h, 5 * u, selected ? 'rgba(255, 255, 255, 0.20)' : 'rgba(255, 255, 255, 0.07)');
+      this.p.fillRR(s.x, s.y, s.w, s.h, 5 * u,
+        selected ? 'rgba(10, 38, 46, 0.82)' : 'rgba(0, 0, 0, 0.32)');
       if (selected) {
         this.p.setAlpha(0.6);
         this.p.fillRR(s.x - 2 * u, s.y - 2 * u, s.w + 4 * u, s.h + 4 * u, 7 * u, 'rgba(126, 227, 196, 0.32)');
@@ -1713,7 +1838,7 @@ export class Hud {
         // 武器格：品质色描边 + 图标 + 强化角标
         const tc = TIER_COLORS[item.def.tier] || '#FFFFFF';
         this.p.strokeRR(s.x + 1 * u, s.y + 1 * u, s.w - 2 * u, s.h - 2 * u, 4 * u, tc, 1.4 * u, 0.85);
-        this.drawWeaponIcon(s.x + s.w / 2, s.y + s.h * 0.52, s.w * 0.7, item.def.color, item.def.name);
+        this.drawWeaponIcon(s.x + s.w / 2, s.y + s.h * 0.52, s.w * 0.86, item.def.color, item.def.id);
         if (item.bonus > 0) {
           this.p.text(`+${item.bonus}`, s.x + s.w - 2.5 * u, s.y + s.h - 6.5 * u, {
             size: 7.5 * u, color: '#FFD54F', align: 'right',
@@ -1739,33 +1864,238 @@ export class Hud {
     }
   }
 
-  /** 绘制武器小图标（简化的剑形） */
-  private drawWeaponIcon(cx: number, cy: number, size: number, color: string, name: string): void {
-    const dark = shadeHex(color, 0.55);
-    const light = shadeHex(color, 1.2);
-    // 剑柄
-    const hiltW = size * 0.5;
-    const hiltH = size * 0.12;
-    this.p.rect(cx - hiltW / 2, cy + size * 0.18, hiltW, hiltH, dark);
-    // 剑柄末端
-    this.p.rect(cx - size * 0.08, cy + size * 0.18 + hiltH, size * 0.16, size * 0.1, '#8D6E63');
-    // 剑刃（三角形）
-    const bladeTop = cy - size * 0.42;
-    const bladeBot = cy + size * 0.18;
-    const bw = size * 0.22;
-    this.p.quadFill([
-      [cx - bw, bladeBot], [cx + bw, bladeBot], [cx, bladeTop],
-    ], color);
-    // 剑刃高光
-    this.p.quadFill([
-      [cx - bw * 0.3, bladeBot], [cx, bladeBot], [cx, bladeTop],
-    ], light);
-    // 剑刃描边
-    this.p.polyStroke([[cx - bw, bladeBot], [cx, bladeTop], [cx + bw, bladeBot]], dark, 1);
-    // 长矛/长柄武器额外画长杆
-    if (name.includes('矛') || name.includes('镰') || name.includes('锤')) {
-      this.p.rect(cx - size * 0.04, cy - size * 0.05, size * 0.08, size * 0.45, '#6D4C41');
+  /** 快捷栏武器图标：按武器类型绘制对应造型 */
+  private drawWeaponIcon(cx: number, cy: number, size: number, color: string, id: string): void {
+    const s = size;
+    switch (weaponKind(id)) {
+      case 'heavy':
+        if (id === 'w_hammer') this.drawHammerShape(cx, cy, s, color);
+        else if (id === 'w_scythe') this.drawScytheShape(cx, cy, s, color);
+        else this.drawAxeShape(cx, cy, s, color);
+        break;
+      case 'bow': this.drawBowShape(cx, cy, s, color); break;
+      case 'staff': this.drawStaffShape(cx, cy, s, color); break;
+      case 'spear': this.drawSpearShape(cx, cy, s, color); break;
+      case 'crossbow': this.drawCrossbowShape(cx, cy, s, color); break;
+      case 'gun': this.drawGunShape(cx, cy, s, color); break;
+      case 'dagger': this.drawSwordShape(cx, cy + s * 0.05, s * 0.80, color); break;
+      default: this.drawSwordShape(cx, cy, s, color);
     }
+  }
+
+  /** 战斧/重武器：木质长柄 + 双刃斧头 + 金箍 */
+  private drawAxeShape(cx: number, cy: number, s: number, color: string): void {
+    const p = this.p;
+    const hi = shadeHex(color, 1.30);
+    const mid = shadeHex(color, 0.86);
+    const sh = shadeHex(color, 0.62);
+    // 木质长柄 + 左侧高光
+    p.rect(cx - s * 0.045, cy - s * 0.30, s * 0.09, s * 0.80, '#6D4C41');
+    p.rect(cx - s * 0.045, cy - s * 0.30, s * 0.032, s * 0.80, '#8D6E63');
+    // 斧头：左刃
+    p.quadFill([
+      [cx - s * 0.055, cy - s * 0.40], [cx - s * 0.34, cy - s * 0.44],
+      [cx - s * 0.37, cy - s * 0.08], [cx - s * 0.055, cy - s * 0.04],
+    ], mid);
+    // 斧头：右刃
+    p.quadFill([
+      [cx + s * 0.055, cy - s * 0.40], [cx + s * 0.34, cy - s * 0.44],
+      [cx + s * 0.37, cy - s * 0.08], [cx + s * 0.055, cy - s * 0.04],
+    ], sh);
+    // 刃口高光
+    p.quadFill([
+      [cx - s * 0.34, cy - s * 0.44], [cx - s * 0.37, cy - s * 0.08],
+      [cx - s * 0.28, cy - s * 0.10], [cx - s * 0.26, cy - s * 0.42],
+    ], hi);
+    p.quadFill([
+      [cx + s * 0.34, cy - s * 0.44], [cx + s * 0.37, cy - s * 0.08],
+      [cx + s * 0.30, cy - s * 0.10], [cx + s * 0.28, cy - s * 0.42],
+    ], shadeHex(color, 0.48));
+    // 刃口亮线（与木柄拉开对比）
+    p.polyStroke([[cx - s * 0.345, cy - s * 0.45], [cx - s * 0.375, cy - s * 0.07]],
+      'rgba(255, 255, 255, 0.75)', Math.max(1, s * 0.022));
+    p.polyStroke([[cx + s * 0.345, cy - s * 0.45], [cx + s * 0.375, cy - s * 0.07]],
+      'rgba(255, 255, 255, 0.55)', Math.max(1, s * 0.022));
+    // 金箍
+    p.rect(cx - s * 0.075, cy - s * 0.08, s * 0.15, s * 0.075, '#FFC107');
+    p.rect(cx - s * 0.075, cy - s * 0.04, s * 0.15, s * 0.03, '#FFE082');
+  }
+
+  /** 巨锤：木质长柄 + 方形金属锤头 + 金箍 */
+  private drawHammerShape(cx: number, cy: number, s: number, color: string): void {
+    const p = this.p;
+    const hi = shadeHex(color, 1.30);
+    const mid = shadeHex(color, 0.86);
+    const sh = shadeHex(color, 0.55);
+    // 木质长柄（比斧柄略粗）
+    p.rect(cx - s * 0.050, cy - s * 0.28, s * 0.10, s * 0.80, '#6D4C41');
+    p.rect(cx - s * 0.050, cy - s * 0.28, s * 0.035, s * 0.80, '#8D6E63');
+    // 金箍（锤头下方）
+    p.rect(cx - s * 0.085, cy - s * 0.30, s * 0.17, s * 0.055, '#FFC107');
+    p.rect(cx - s * 0.085, cy - s * 0.275, s * 0.17, s * 0.02, '#FFE082');
+    // 锤头主体（方形）
+    const hx = cx - s * 0.26, hy = cy - s * 0.55;
+    const hw = s * 0.52, hh = s * 0.28;
+    p.rect(hx, hy, hw, hh, mid);
+    // 锤头右面阴影
+    p.rect(hx + hw * 0.72, hy, hw * 0.28, hh, sh);
+    // 锤头上面高光
+    p.rect(hx, hy, hw, hh * 0.18, hi);
+    // 锤头棱角描边
+    p.polyStroke([
+      [hx, hy], [hx + hw, hy], [hx + hw, hy + hh], [hx, hy + hh], [hx, hy],
+    ], shadeHex(color, 0.40), Math.max(1.2, s * 0.022));
+    // 正面铆钉 4 颗
+    const rv = Math.max(1.2, s * 0.028);
+    p.circle(hx + hw * 0.22, hy + hh * 0.38, rv, '#FFC107');
+    p.circle(hx + hw * 0.50, hy + hh * 0.38, rv, '#FFC107');
+    p.circle(hx + hw * 0.22, hy + hh * 0.72, rv, '#FFC107');
+    p.circle(hx + hw * 0.50, hy + hh * 0.72, rv, '#FFC107');
+  }
+
+  /** 镰刀：木质短柄 + 弧形弯刃 + 金箍 */
+  private drawScytheShape(cx: number, cy: number, s: number, color: string): void {
+    const p = this.p;
+    const hi = shadeHex(color, 1.30);
+    const mid = shadeHex(color, 0.86);
+    const sh = shadeHex(color, 0.55);
+    // 木质短柄（垂直向下）
+    p.rect(cx - s * 0.040, cy - s * 0.02, s * 0.08, s * 0.62, '#6D4C41');
+    p.rect(cx - s * 0.040, cy - s * 0.02, s * 0.028, s * 0.62, '#8D6E63');
+    // 金箍（柄顶端）
+    p.rect(cx - s * 0.065, cy - s * 0.04, s * 0.13, s * 0.06, '#FFC107');
+    // 弯刃主体（从柄顶端向左弯出的月牙形）
+    p.quadFill([
+      [cx - s * 0.05, cy - s * 0.04],        // 柄顶端 左
+      [cx - s * 0.03, cy - s * 0.04],        // 柄顶端 右
+      [cx - s * 0.42, cy - s * 0.34],        // 刀刃尖部 右
+      [cx - s * 0.38, cy - s * 0.42],        // 刀刃尖部 左
+    ], mid);
+    // 弯刃上半高光（提亮外弧）
+    p.quadFill([
+      [cx - s * 0.05, cy - s * 0.04],
+      [cx - s * 0.03, cy - s * 0.04],
+      [cx - s * 0.34, cy - s * 0.30],
+      [cx - s * 0.22, cy - s * 0.18],
+    ], hi);
+    // 弯刃下半阴影
+    p.quadFill([
+      [cx - s * 0.38, cy - s * 0.42],
+      [cx - s * 0.42, cy - s * 0.34],
+      [cx - s * 0.30, cy - s * 0.20],
+      [cx - s * 0.20, cy - s * 0.14],
+    ], sh);
+    // 弯刃亮线（刀刃边缘）
+    p.polyStroke([
+      [cx - s * 0.38, cy - s * 0.42],
+      [cx - s * 0.22, cy - s * 0.36],
+      [cx - s * 0.12, cy - s * 0.24],
+      [cx - s * 0.06, cy - s * 0.12],
+    ], 'rgba(255, 255, 255, 0.70)', Math.max(1, s * 0.022));
+    // 弯刃外轮廓描边
+    p.polyStroke([
+      [cx - s * 0.05, cy - s * 0.04],
+      [cx - s * 0.14, cy - s * 0.06],
+      [cx - s * 0.24, cy - s * 0.12],
+      [cx - s * 0.34, cy - s * 0.22],
+      [cx - s * 0.40, cy - s * 0.34],
+    ], shadeHex(color, 0.40), Math.max(1, s * 0.02));
+  }
+
+  /** 弓：品质色弓臂 + 弓弦 + 握把 */
+  private drawBowShape(cx: number, cy: number, s: number, color: string): void {
+    const p = this.p;
+    const limb: number[][] = [
+      [cx - s * 0.06, cy - s * 0.46], [cx + s * 0.09, cy - s * 0.34],
+      [cx + s * 0.18, cy - s * 0.16], [cx + s * 0.20, cy],
+      [cx + s * 0.18, cy + s * 0.16], [cx + s * 0.09, cy + s * 0.34],
+      [cx - s * 0.06, cy + s * 0.46],
+    ];
+    // 弓弦
+    p.polyStroke([[cx - s * 0.06, cy - s * 0.46], [cx - s * 0.06, cy + s * 0.46]],
+      'rgba(255, 255, 255, 0.75)', Math.max(1, s * 0.018));
+    // 弓臂（底色 + 高光）
+    p.polyStroke(limb, shadeHex(color, 0.62), Math.max(1.5, s * 0.085));
+    p.polyStroke(limb, color, Math.max(1, s * 0.055));
+    p.polyStroke(limb, shadeHex(color, 1.35), Math.max(1, s * 0.022));
+    // 握把
+    p.rect(cx + s * 0.14, cy - s * 0.10, s * 0.10, s * 0.20, '#5D4037');
+  }
+
+  /** 法杖：木杖 + 顶部宝石 + 金托 + 光晕 */
+  private drawStaffShape(cx: number, cy: number, s: number, color: string): void {
+    const p = this.p;
+    // 光晕
+    p.circle(cx, cy - s * 0.42, s * 0.20, 'rgba(255, 255, 255, 0.12)');
+    // 木杖
+    p.rect(cx - s * 0.038, cy - s * 0.30, s * 0.076, s * 0.78, '#6D4C41');
+    p.rect(cx - s * 0.038, cy - s * 0.30, s * 0.026, s * 0.78, '#8D6E63');
+    // 金托
+    p.quadFill([
+      [cx - s * 0.085, cy - s * 0.27], [cx + s * 0.085, cy - s * 0.27],
+      [cx + s * 0.055, cy - s * 0.36], [cx - s * 0.055, cy - s * 0.36],
+    ], '#FFC107');
+    // 宝石
+    p.circle(cx, cy - s * 0.45, s * 0.115, color);
+    p.circle(cx - s * 0.035, cy - s * 0.485, s * 0.045, shadeHex(color, 1.55));
+    p.circleStroke(cx, cy - s * 0.45, s * 0.115, shadeHex(color, 0.55), Math.max(1, s * 0.02));
+    // 杖尾金箍
+    p.rect(cx - s * 0.05, cy + s * 0.42, s * 0.10, s * 0.055, '#FFC107');
+  }
+
+  /** 长矛：木杆 + 品质色矛尖 + 金箍 */
+  private drawSpearShape(cx: number, cy: number, s: number, color: string): void {
+    const p = this.p;
+    // 木杆
+    p.rect(cx - s * 0.032, cy - s * 0.28, s * 0.064, s * 0.80, '#6D4C41');
+    p.rect(cx - s * 0.032, cy - s * 0.28, s * 0.022, s * 0.80, '#8D6E63');
+    // 矛尖
+    p.quadFill([[cx - s * 0.075, cy - s * 0.28], [cx + s * 0.075, cy - s * 0.28], [cx, cy - s * 0.56]], color);
+    p.quadFill([[cx - s * 0.075, cy - s * 0.28], [cx, cy - s * 0.28], [cx, cy - s * 0.56]], shadeHex(color, 1.32));
+    // 金箍
+    p.rect(cx - s * 0.058, cy - s * 0.26, s * 0.116, s * 0.05, '#FFC107');
+  }
+
+  /** 弩：横向弓臂 + 弓弦 + 竖柄 + 箭 */
+  private drawCrossbowShape(cx: number, cy: number, s: number, color: string): void {
+    const p = this.p;
+    // 弓臂
+    p.polyStroke([
+      [cx - s * 0.36, cy - s * 0.22], [cx - s * 0.18, cy - s * 0.10],
+      [cx + s * 0.18, cy - s * 0.10], [cx + s * 0.36, cy - s * 0.22],
+    ], shadeHex(color, 0.70), Math.max(1.5, s * 0.09));
+    p.polyStroke([
+      [cx - s * 0.36, cy - s * 0.22], [cx - s * 0.18, cy - s * 0.10],
+      [cx + s * 0.18, cy - s * 0.10], [cx + s * 0.36, cy - s * 0.22],
+    ], color, Math.max(1, s * 0.055));
+    // 弓弦
+    p.polyStroke([[cx - s * 0.36, cy - s * 0.22], [cx + s * 0.36, cy - s * 0.22]],
+      'rgba(255, 255, 255, 0.7)', Math.max(1, s * 0.018));
+    // 竖柄
+    p.rect(cx - s * 0.04, cy - s * 0.14, s * 0.08, s * 0.62, '#6D4C41');
+    // 箭杆 + 箭头
+    p.rect(cx - s * 0.015, cy - s * 0.44, s * 0.03, s * 0.36, '#8D6E63');
+    p.quadFill([[cx - s * 0.045, cy - s * 0.42], [cx + s * 0.045, cy - s * 0.42], [cx, cy - s * 0.54]], color);
+  }
+
+  /** 火焰喷管：金属管身 + 喷嘴 + 火焰 + 握把 */
+  private drawGunShape(cx: number, cy: number, s: number, color: string): void {
+    const p = this.p;
+    // 火焰（在喷嘴上方）
+    p.quadFill([[cx - s * 0.075, cy - s * 0.26], [cx + s * 0.075, cy - s * 0.26], [cx, cy - s * 0.54]], '#FF7043');
+    p.quadFill([[cx - s * 0.038, cy - s * 0.26], [cx + s * 0.038, cy - s * 0.26], [cx, cy - s * 0.45]], '#FFD54F');
+    // 管身
+    p.rect(cx - s * 0.10, cy - s * 0.14, s * 0.20, s * 0.62, '#455A64');
+    p.rect(cx - s * 0.10, cy - s * 0.14, s * 0.06, s * 0.62, '#607D8B');
+    // 喷嘴
+    p.quadFill([
+      [cx - s * 0.13, cy - s * 0.14], [cx + s * 0.13, cy - s * 0.14],
+      [cx + s * 0.085, cy - s * 0.28], [cx - s * 0.085, cy - s * 0.28],
+    ], '#37474F');
+    // 品质色条纹
+    p.rect(cx - s * 0.10, cy + s * 0.10, s * 0.20, s * 0.06, color);
+    // 握把
+    p.rect(cx - s * 0.05, cy + s * 0.30, s * 0.10, s * 0.18, '#5D4037');
   }
 
   private drawJoystick(d: HudData): void {
@@ -1837,11 +2167,15 @@ export class Hud {
     // 眼睛形状
     const cx = b.x + b.w / 2;
     const cy = b.y + b.h / 2;
-    const ew = b.w * 0.42;
-    const eh = b.h * 0.26;
-    this.p.ellStroke(cx, cy, ew, eh, 0, WHITE, 1.8 * u);
-    this.p.circle(cx, cy, b.w * 0.13, WHITE);
-    this.p.circle(cx, cy, b.w * 0.06, '#0b1220');
+    if (this.iconFrames['eye']) {
+      this.p.iconAt('eye', cx, cy, b.w * 0.6, third ? '#7EE3C4' : '#FFFFFF');
+    } else {
+      const ew = b.w * 0.42;
+      const eh = b.h * 0.26;
+      this.p.ellStroke(cx, cy, ew, eh, 0, WHITE, 1.8 * u);
+      this.p.circle(cx, cy, b.w * 0.13, WHITE);
+      this.p.circle(cx, cy, b.w * 0.06, '#0b1220');
+    }
   }
 
   private drawMusicButton(): void {
@@ -1852,7 +2186,11 @@ export class Hud {
     this.p.strokeRR(b.x, b.y, b.w, b.h, 8 * u, on ? '#8FDD6A' : 'rgba(255, 255, 255, 0.18)', 1.5 * u);
     const cx = b.x + b.w / 2;
     const cy = b.y + b.h / 2;
-    this.p.text('♪', cx, cy + 1 * u, { size: 17 * u, color: on ? '#8FDD6A' : '#6A7488', align: 'center' });
+    if (this.iconFrames['music']) {
+      this.p.iconAt('music', cx, cy, b.w * 0.62, on ? '#8FDD6A' : '#6A7488');
+    } else {
+      this.p.text('♪', cx, cy + 1 * u, { size: 17 * u, color: on ? '#8FDD6A' : '#6A7488', align: 'center' });
+    }
     if (!on) {
       // 关闭状态：红色斜线覆盖
       const dx = b.w * 0.3;
@@ -1970,8 +2308,12 @@ export class Hud {
     }
   }
 
-  /** 金币图标：外圈金环 + 中心方孔 + 高光 */
+  /** 金币图标：优先使用 freegameui PNG 图标；未就绪时回退矢量绘制 */
   private drawCoinIcon(cx: number, cy: number, rr: number): void {
+    if (this.iconFrames['coin']) {
+      this.p.iconAt('coin', cx, cy, rr * 2.2, '#FFCE3A');
+      return;
+    }
     const p = this.p;
     const u = this.u;
     p.circle(cx, cy, rr, '#FFC107');
@@ -2414,14 +2756,18 @@ export class Hud {
     const s = b.r * 0.56;
     const cx = b.x;
     const cy = b.y - 1.5 * u;
-    p.fillRR(cx - s * 0.9, cy - s * 0.8, s * 1.8, s * 1.6, s * 0.28, 'rgba(16, 44, 30, 0.95)');
-    p.strokeRR(cx - s * 0.9, cy - s * 0.8, s * 1.8, s * 1.6, s * 0.28, '#7BE38A', Math.max(1, s * 0.14));
-    p.rect(cx - s * 0.9, cy - s * 0.62, s * 1.8, s * 0.3, '#7BE38A');
-    p.rect(cx - s * 0.5, cy - s * 1.0, s * 0.16, s * 0.4, '#7BE38A');
-    p.rect(cx + s * 0.34, cy - s * 1.0, s * 0.16, s * 0.4, '#7BE38A');
-    p.polyStroke([
-      [cx - s * 0.42, cy + s * 0.18], [cx - s * 0.08, cy + s * 0.5], [cx + s * 0.5, cy - s * 0.16],
-    ], '#B9F6CA', Math.max(1, s * 0.2));
+    if (this.iconFrames['calendar']) {
+      this.p.iconAt('calendar', cx, cy, s * 2.2, '#7BE38A');
+    } else {
+      p.fillRR(cx - s * 0.9, cy - s * 0.8, s * 1.8, s * 1.6, s * 0.28, 'rgba(16, 44, 30, 0.95)');
+      p.strokeRR(cx - s * 0.9, cy - s * 0.8, s * 1.8, s * 1.6, s * 0.28, '#7BE38A', Math.max(1, s * 0.14));
+      p.rect(cx - s * 0.9, cy - s * 0.62, s * 1.8, s * 0.3, '#7BE38A');
+      p.rect(cx - s * 0.5, cy - s * 1.0, s * 0.16, s * 0.4, '#7BE38A');
+      p.rect(cx + s * 0.34, cy - s * 1.0, s * 0.16, s * 0.4, '#7BE38A');
+      p.polyStroke([
+        [cx - s * 0.42, cy + s * 0.18], [cx - s * 0.08, cy + s * 0.5], [cx + s * 0.5, cy - s * 0.16],
+      ], '#B9F6CA', Math.max(1, s * 0.2));
+    }
 
     if (this.dailyClaimable) {
       p.glow(b.x + b.r * 0.7, b.y - b.r * 0.7, 10 * u, '#FF5252', 0.4 * (0.6 + 0.4 * hot));
@@ -2453,6 +2799,9 @@ export class Hud {
     p.glow(W / 2, py + 28 * u, 90 * u, '#7BE38A', 0.15);
 
     p.text('每日福利', W / 2, py + 22 * u, { size: 19 * u, color: '#B9F6CA', align: 'center' });
+    if (this.iconFrames['quest']) {
+      p.iconAt('quest', px + 24 * u, py + 22 * u, 26 * u, '#7BE38A');
+    }
     p.text(`连续签到 ${dd.streak} 天 · 每日 0 点重置`, W / 2, py + 39 * u, {
       size: 8.5 * u, color: 'rgba(255,255,255,0.45)', align: 'center',
     });
@@ -2514,16 +2863,26 @@ export class Hud {
       p.fillRR(rx, y, rw, rh, 11 * u, i % 2 === 0 ? 'rgba(255,255,255,0.05)' : 'rgba(255,255,255,0.025)');
       p.strokeRR(rx, y, rw, rh, 11 * u, 'rgba(255,255,255,0.07)', 1);
 
-      p.text(it.name, rx + 12 * u, y + 11 * u, { size: 10.5 * u, color: '#FFFFFF', align: 'left' });
-      p.text(`${Math.min(it.cur, it.need)}/${it.need}`, rx + 12 * u, y + 26 * u, {
+      // 任务类型图标
+      const iconKey = it.key === 'kill' ? 'skull' : it.key === 'chest' ? 'chest' : it.key === 'mech' ? 'robot' : '';
+      const ix = rx + 15 * u;
+      const iy = y + rh / 2;
+      if (iconKey && this.iconFrames[iconKey]) {
+        p.iconAt(iconKey, ix, iy, 19 * u, it.done ? '#9CFFB0' : 'rgba(255,255,255,0.72)');
+      } else {
+        p.circle(ix, iy, 2.4 * u, 'rgba(255,255,255,0.30)');
+      }
+
+      p.text(it.name, rx + 30 * u, y + 11 * u, { size: 10.5 * u, color: '#FFFFFF', align: 'left' });
+      p.text(`${Math.min(it.cur, it.need)}/${it.need}`, rx + 30 * u, y + 26 * u, {
         size: 8.5 * u, color: it.done ? '#B9F6CA' : 'rgba(255,255,255,0.5)', align: 'left',
       });
-      p.text(it.desc, rx + 66 * u, y + 26 * u, { size: 8.5 * u, color: 'rgba(255,255,255,0.42)', align: 'left' });
+      p.text(it.desc, rx + 84 * u, y + 26 * u, { size: 8.5 * u, color: 'rgba(255,255,255,0.42)', align: 'left' });
 
       // 进度条
-      const pbarX = rx + 12 * u;
+      const pbarX = rx + 30 * u;
       const pbarY = y + 37 * u;
-      const pbarW = rw - 24 * u - 74 * u;
+      const pbarW = rw - 42 * u - 74 * u;
       const ratio = Math.max(0, Math.min(1, it.cur / it.need));
       p.fillRR(pbarX, pbarY, pbarW, 4 * u, 2 * u, 'rgba(255,255,255,0.10)');
       if (ratio > 0.01) p.fillRR(pbarX, pbarY, pbarW * ratio, 4 * u, 2 * u, it.claimed ? 'rgba(123,227,138,0.45)' : '#7BE38A');
@@ -2588,12 +2947,18 @@ export class Hud {
     p.fillRR(cardX, cardY, cardW, 58 * u, 12 * u, 'rgba(77, 208, 225, 0.08)');
     p.strokeRR(cardX, cardY, cardW, 58 * u, 12 * u, 'rgba(77, 208, 225, 0.28)', 1);
     const cw = cardW / 2;
+    if (this.iconFrames['trophy']) {
+      p.iconAt('trophy', cardX + cw / 2 - 25 * u, cardY + 14 * u, 12 * u, '#FFD54F');
+    }
     p.text('最高波数', cardX + cw / 2, cardY + 14 * u, {
       size: 8.5 * u, color: 'rgba(255,255,255,0.5)', align: 'center',
     });
     p.text(String(r.bestWave), cardX + cw / 2, cardY + 38 * u, {
       size: 22 * u, color: '#FFD54F', align: 'center', stroke: 'rgba(0,0,0,0.4)', strokeWidth: 2,
     });
+    if (this.iconFrames['skull']) {
+      p.iconAt('skull', cardX + cw + cw / 2 - 33 * u, cardY + 14 * u, 12 * u, '#B9F6CA');
+    }
     p.text('单局最高击杀', cardX + cw + cw / 2, cardY + 14 * u, {
       size: 8.5 * u, color: 'rgba(255,255,255,0.5)', align: 'center',
     });
@@ -2602,7 +2967,10 @@ export class Hud {
     });
 
     // 历史战绩（前 4 局）
-    p.text('历史战绩', px + 16 * u, py + 126 * u, { size: 9 * u, color: 'rgba(255,255,255,0.55)', align: 'left' });
+    if (this.iconFrames['trophy']) {
+      p.iconAt('trophy', px + 20 * u, py + 126 * u, 12 * u, 'rgba(255,255,255,0.45)');
+    }
+    p.text('历史战绩', px + 30 * u, py + 126 * u, { size: 9 * u, color: 'rgba(255,255,255,0.55)', align: 'left' });
     const list = r.runs.slice(0, 4);
     if (list.length === 0) {
       p.text('还没有战绩，先去打一局吧', W / 2, py + 160 * u, {
@@ -2631,6 +2999,9 @@ export class Hud {
     this.rankShareBtn = sb;
     p.fillRR(sb.x, sb.y, sb.w, sb.h, 16 * u, 'rgba(255, 193, 7, 0.92)');
     p.strokeRR(sb.x, sb.y, sb.w, sb.h, 16 * u, 'rgba(255, 255, 255, 0.55)', 1);
+    if (this.iconFrames['gift']) {
+      p.iconAt('gift', sb.x + 20 * u, sb.y + 16 * u, 20 * u, '#3A2A00');
+    }
     p.text('分享战绩 · 领 1 枚复活币', W / 2, sb.y + 16 * u, {
       size: 11.5 * u, color: '#3A2A00', align: 'center',
     });
@@ -2955,6 +3326,9 @@ export class Hud {
     this.p.glow(W / 2, py + 26 * u, 58 * u, PINK, 0.16);
 
     this.p.text('已暂停', W / 2, py + 32 * u, { size: 22 * u, color: WHITE, align: 'center' });
+    if (this.iconFrames['pause']) {
+      this.p.iconAt('pause', px + 24 * u, py + 32 * u, 28 * u, WHITE);
+    }
     this.p.text(`第 ${d.wave} 波 · 击杀 ${d.kills}`, W / 2, py + 54 * u, {
       size: 9.5 * u, color: 'rgba(255,255,255,0.55)', align: 'center',
     });
@@ -2979,9 +3353,12 @@ export class Hud {
     this.musTBtn = { x: rx, y: my, w: rw * 0.36, h: mh, id: 'musT' };
     this.p.fillRR(rx, my, rw * 0.36, mh, 10 * u, on ? 'rgba(76, 175, 80, 0.30)' : 'rgba(255, 255, 255, 0.10)');
     this.p.strokeRR(rx, my, rw * 0.36, mh, 10 * u, on ? GREEN : 'rgba(255, 255, 255, 0.18)', 1);
-    this.p.text(on ? '♪ 音乐开' : '♪ 音乐关', rx + rw * 0.18, my + mh / 2, {
+    this.p.text(on ? '音乐开' : '音乐关', rx + rw * 0.18 + 8 * u, my + mh / 2, {
       size: 11 * u, color: on ? '#A5E8A0' : 'rgba(255,255,255,0.6)', align: 'center',
     });
+    if (this.iconFrames['music']) {
+      this.p.iconAt('music', rx + 14 * u, my + mh / 2, 18 * u, on ? '#A5E8A0' : 'rgba(255,255,255,0.5)');
+    }
 
     const vx = rx + rw * 0.42;
     const vw = rw * 0.58;
@@ -3036,6 +3413,9 @@ export class Hud {
       haveToken ? 'rgba(255, 193, 7, 0.20)' : 'rgba(255,255,255,0.07)');
     this.p.strokeRR(this.deadTokenBtn.x, ry, tokenW, 46 * u, 10 * u,
       haveToken ? 'rgba(255, 213, 79, 0.75)' : 'rgba(255,255,255,0.15)', 1.2 * u);
+    if (this.iconFrames['gift']) {
+      this.p.iconAt('gift', this.deadTokenBtn.x + 16 * u, ry + 23 * u, 22 * u, haveToken ? '#FFD54F' : 'rgba(255,255,255,0.35)');
+    }
     this.p.text(haveToken ? `复活币 ×${d.reviveCoins}` : '无复活币', this.deadTokenBtn.x + tokenW / 2, ry + 17 * u, {
       size: 11 * u, color: haveToken ? '#FFD54F' : 'rgba(255,255,255,0.45)', align: 'center',
     });
@@ -3133,6 +3513,9 @@ export class Hud {
     this.p.strokeRR(px, py, pw, ph, 16 * u, 'rgba(255, 255, 255, 0.16)', 1);
 
     this.p.text('人物', W / 2, py + 22 * u, { size: 17 * u, color: WHITE, align: 'center' });
+    if (this.iconFrames['armor']) {
+      this.p.iconAt('armor', px + 24 * u, py + 22 * u, 24 * u, '#FFFFFF');
+    }
     this.p.text('角色与装备 · 游戏已暂停', W / 2, py + 37 * u, {
       size: 8.5 * u, color: 'rgba(255,255,255,0.4)', align: 'center',
     });
@@ -3144,6 +3527,9 @@ export class Hud {
     this.p.text('✕', this.charCloseBtn.x + 14 * u, this.charCloseBtn.y + 14 * u, {
       size: 13 * u, color: 'rgba(255,255,255,0.8)', align: 'center',
     });
+    if (this.iconFrames['close']) {
+      this.p.iconAt('close', this.charCloseBtn.x + 14 * u, this.charCloseBtn.y + 14 * u, 20 * u, 'rgba(255,255,255,0.8)');
+    }
 
     // ---- 左侧：人物居中 + 上下左右装备槽 ----
     const regionX = px + 16 * u;
@@ -3315,6 +3701,9 @@ export class Hud {
     this.p.strokeRR(px, py, pw, ph, 16 * u, 'rgba(255, 255, 255, 0.16)', 1);
 
     this.p.text('物品栏', W / 2, py + 22 * u, { size: 17 * u, color: WHITE, align: 'center' });
+    if (this.iconFrames['bag']) {
+      this.p.iconAt('bag', px + 24 * u, py + 22 * u, 24 * u, '#FFFFFF');
+    }
     this.p.text(`装备 ${b.items.length} 件 · 宝剑图鉴 ${b.collected.length}/${WEAPONS.length} · 游戏已暂停`,
       W / 2, py + 37 * u, { size: 8.5 * u, color: 'rgba(255,255,255,0.4)', align: 'center' });
 
@@ -3325,6 +3714,9 @@ export class Hud {
     this.p.text('✕', this.bagCloseBtn.x + 14 * u, this.bagCloseBtn.y + 14 * u, {
       size: 13 * u, color: 'rgba(255,255,255,0.8)', align: 'center',
     });
+    if (this.iconFrames['close']) {
+      this.p.iconAt('close', this.bagCloseBtn.x + 14 * u, this.bagCloseBtn.y + 14 * u, 20 * u, 'rgba(255,255,255,0.8)');
+    }
 
     const gridX = px + 14 * u;
     const gridW = pw - 28 * u;

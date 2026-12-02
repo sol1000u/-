@@ -117,6 +117,18 @@ export function measureText(str: string, size: number): number {
   return w * size;
 }
 
+/** 图标绘制请求：由 Hud 的 Sprite 图层消费（Painter 本身只画矢量） */
+export interface IconReq {
+  name: string;
+  /** Cocos 中心坐标（y 向上），已含 Painter 变换 */
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  color: string;
+  alpha: number;
+}
+
 export class Painter {
   readonly g: Graphics;
   private readonly host: Node;
@@ -132,6 +144,9 @@ export class Painter {
   private texts: TextItem[] = [];
   /** 当前帧文本数量（texts 数组跨帧复用，避免每帧新建对象造成 GC 抖动） */
   private textCount = 0;
+  /** 当前帧图标请求（复用对象避免每帧 GC） */
+  readonly icons: IconReq[] = [];
+  iconCount = 0;
   alpha = 1;
 
   private m: Mat = { ...IDENTITY };
@@ -158,6 +173,7 @@ export class Painter {
     this.m = { ...IDENTITY };
     this.stack.length = 0;
     this.textCount = 0;
+    this.iconCount = 0;
   }
 
   end(): void {
@@ -228,6 +244,37 @@ export class Painter {
 
   private close(): void {
     this.g.close();
+  }
+
+  /**
+   * 记录一个图片图标绘制请求（左上原点、y 向下、与 rect 同坐标习惯）。
+   * Painter 只负责记账 + 应用变换，实际 Sprite 由 Hud 的图标图层渲染。
+   * 缺图时 Hud 会自动跳过；可用 color 对白色图标染色。
+   */
+  icon(name: string, x: number, y: number, w: number, h: number, color = '#FFFFFF', alpha = 1): void {
+    const m = this.m;
+    const cx = m.a * (x + w / 2) + m.c * (y + h / 2) + m.e - this.halfW;
+    const cy = this.halfH - (m.b * (x + w / 2) + m.d * (y + h / 2) + m.f);
+    const sx = Math.sqrt(m.a * m.a + m.b * m.b) * w;
+    const sy = Math.sqrt(m.c * m.c + m.d * m.d) * h;
+    let req = this.icons[this.iconCount];
+    if (!req) {
+      req = { name: '', x: 0, y: 0, w: 0, h: 0, color: '#FFFFFF', alpha: 1 };
+      this.icons.push(req);
+    }
+    req.name = name;
+    req.x = cx;
+    req.y = cy;
+    req.w = sx;
+    req.h = sy;
+    req.color = color;
+    req.alpha = alpha * this.alpha;
+    this.iconCount++;
+  }
+
+  /** 按中心点 + 边长绘制图标（便于替换原 circle 类图标） */
+  iconAt(name: string, cx: number, cy: number, size: number, color = '#FFFFFF', alpha = 1): void {
+    this.icon(name, cx - size / 2, cy - size / 2, size, size, color, alpha);
   }
 
   private setFill(color: string, alphaMul = 1): void {
